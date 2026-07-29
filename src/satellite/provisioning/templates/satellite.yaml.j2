@@ -1,0 +1,134 @@
+# Renfield Satellite Configuration
+# Managed by Ansible — do not edit manually
+
+satellite:
+  id: "{{ satellite_id }}"
+  room: "{{ satellite_room }}"
+  language: "{{ satellite_language }}"
+
+server:
+  url: "{{ server_url }}"
+  auto_discover: {{ server_auto_discover | lower }}
+  discovery_timeout: 10
+  reconnect_interval: 5
+  heartbeat_interval: 30
+  ping_interval: {{ server_ping_interval | default(15) }}
+  ping_timeout: {{ server_ping_timeout | default(8) }}
+  register_timeout: {{ server_register_timeout | default(15) }}
+  max_disconnected_seconds: {{ server_max_disconnected_seconds | default(300) }}
+  auth_enabled: {{ server_auth_enabled | lower }}
+  verify_tls: {{ server_verify_tls | lower }}
+  # Per-satellite enrollment PSK (security H1). Set per host in the gitignored
+  # host_vars/satellite-<name>.yml; empty = not enrolled (legacy behavior).
+  enrollment_token: "{{ satellite_enrollment_token | default('') }}"
+
+# OTA release signing (security H6) — pinned public keys verify the signed
+# release manifest before install. require_signature=false until the signing
+# pipeline is live (then fail-closed).
+update:
+  require_signature: {{ satellite_ota_require_signature | default(false) | lower }}
+  release_pubkeys:
+{% for key in satellite_release_pubkeys | default([]) %}
+    - "{{ key }}"
+{% endfor %}
+
+audio:
+  sample_rate: 16000
+  chunk_size: 1280
+  channels: {{ audio_channels }}
+  # Physical mic count (the HARDWARE, not the post-DSP capture channels).
+  # XVF3800 4-mic array and AC108 4-mic HAT both deliver 1 channel post
+  # beamforming → audio_channels=1 is misleading as a "how many mics?"
+  # signal. Set audio_physical_mics in host_vars where the array size
+  # differs from audio_channels; defaults to audio_channels otherwise.
+  physical_mics: {{ audio_physical_mics | default(audio_channels) }}
+  device: "{{ audio_device }}"
+  playback_device: "{{ audio_playback_device }}"
+  # C1 audio uplink codec: "pcm" (legacy base64-in-JSON, default) or "opus"
+  # (binary WS frames; needs libopus0 + opuslib on the Pi AND the backend's
+  # SATELLITE_OPUS_ENABLED — negotiated at register, degrades to pcm otherwise).
+  codec: "{{ audio_codec | default('pcm') }}"
+  # Stereo→mono combine (docs/design/satellite-audio-combine-pipeline.md).
+  # Emitted only when set in host_vars; unset = the satellite auto-derives the
+  # legacy behavior (beamforming→beamform, channels>1→select ch0/ch1, else
+  # passthrough) so un-reprovisioned sats stay byte-identical. The XVF3800 sets
+  # combine=select + select_channel=0 to keep its processed beam (ch0) instead
+  # of letting ALSA downmix beam+AEC-residual to silence.
+{% if audio_combine is defined %}
+  combine: "{{ audio_combine }}"
+{% endif %}
+{% if audio_select_channel is defined %}
+  select_channel: {{ audio_select_channel }}
+{% endif %}
+  beamforming:
+    enabled: {{ beamforming_enabled | lower }}
+{% if beamforming_enabled %}
+    mic_spacing: {{ beamforming_mic_spacing }}
+    steering_angle: 0.0
+{% endif %}
+
+wakeword:
+  model: "{{ wakeword_model }}"
+  threshold: {{ wakeword_threshold }}
+  models_path: "{{ satellite_models_dir }}"
+  refractory_seconds: 2.0
+
+vad:
+  backend: "{{ vad_backend }}"
+  silence_duration_ms: {{ vad_silence_duration_ms }}
+  max_recording_seconds: {{ vad_max_recording_seconds }}
+  silero_threshold: {{ vad_silero_threshold }}
+
+led:
+  type: "{{ led_type | default('apa102') }}"
+  brightness: {{ led_brightness }}
+  # Local default only — the live night brightness is pushed by the backend
+  # (led_night_brightness) over the WebSocket; this just documents the fallback.
+  night_brightness: {{ led_night_brightness | default(5) }}
+  idle_color: "{{ led_idle_color | default('blue') }}"
+  # num_leds is emitted for EVERY led_type so the satellite's capability
+  # report (sent to the fleet page) reflects this device. Pre-fix the
+  # xvf3800 and gpio_rgb branches skipped it → the satellite fell back to
+  # the Python default of 3 regardless of host_vars (the sat-benszimmer
+  # 12-LEDs / sat-arbeitszimmer 0-LEDs drift, 2026-05).
+  num_leds: {{ led_num | default(0) }}
+{% if led_type | default('apa102') == 'gpio_rgb' %}
+  gpio_red: {{ led_gpio_red }}
+  gpio_green: {{ led_gpio_green }}
+  gpio_blue: {{ led_gpio_blue }}
+{% elif led_type | default('apa102') == 'xvf3800' %}
+  xvf_host_path: "{{ xvf_host_path | default('/opt/renfield-satellite/bin/xvf_host') }}"
+{% elif led_type | default('apa102') != 'none' %}
+  spi_bus: 0
+  spi_device: {{ led_spi_device }}
+{% if led_power_pin is not none %}
+  led_power_pin: {{ led_power_pin }}
+{% endif %}
+{% endif %}
+
+display:
+  enabled: {{ display_enabled | default(false) | lower }}
+  width: 240
+  height: 280
+
+camera:
+  enabled: {{ camera_enabled | default(false) | lower }}
+
+button:
+  gpio_pin: {{ button_gpio_pin }}
+  debounce_ms: 50
+
+ble:
+  enabled: {{ ble_enabled | lower }}
+  scan_interval: {{ ble_scan_interval }}
+  scan_duration: {{ ble_scan_duration }}
+  rssi_threshold: {{ ble_rssi_threshold }}
+  continuous: {{ ble_continuous | default(false) | lower }}
+  smoothing_alpha: {{ ble_smoothing_alpha | default(0.4) }}
+  freshness_seconds: {{ ble_freshness_seconds | default(20.0) }}
+{% if enviro_phat_enabled | default(false) %}
+
+enviro:
+  enabled: true
+  read_interval: 30
+{% endif %}

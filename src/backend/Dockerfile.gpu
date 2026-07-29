@@ -1,0 +1,144 @@
+# ============================================================================
+# Renfield Backend - Multi-Stage GPU Docker Build
+# ============================================================================
+# Stage 1: Builder - Compiles Python packages with build dependencies + CUDA
+# Stage 2: Runtime - Minimal image with only runtime dependencies
+# ============================================================================
+# Requires: NVIDIA GPU, nvidia-docker installed
+
+# ============================================================================
+# Stage 1: Builder
+# ============================================================================
+FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu22.04 AS builder
+
+WORKDIR /build
+
+# Install Python + build dependencies (not needed at runtime)
+RUN apt-get update && apt-get install -y \
+    python3.11 \
+    python3.11-venv \
+    python3-pip \
+    pkg-config \
+    portaudio19-dev \
+    libsndfile1-dev \
+    libavformat-dev \
+    libavcodec-dev \
+    libavdevice-dev \
+    libavutil-dev \
+    libswscale-dev \
+    libswresample-dev \
+    gcc \
+    g++ \
+    && rm -rf /var/lib/apt/lists/*
+
+# Make python3.11 the default
+RUN update-alternatives --install /usr/bin/python python /usr/bin/python3.11 1 \
+    && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 1
+
+# Create virtual environment for cleaner copying
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+# Upgrade pip + install setuptools<76 (openai-whisper uses pkg_resources, removed in setuptools 76+)
+RUN pip install --no-cache-dir --upgrade "pip>=25.3" "setuptools<76"
+
+# Install PyTorch cu128 FIRST (single install, correct CUDA version from the start)
+RUN pip install --no-cache-dir torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128
+
+# Install remaining Python dependencies
+# - Filter out torch* (already installed cu128) and openai-whisper (triton version conflict)
+# - Use constraints to prevent transitive deps from replacing cu128 torch/nvidia packages
+# - Install openai-whisper separately with --no-deps (works fine with triton 3.x at runtime)
+COPY requirements.txt .
+RUN grep -v -E "^(torch(audio|vision)?|openai-whisper)([>=<]|$)" requirements.txt | grep -v "github.com" > requirements-filtered.txt \
+    && grep "github.com" requirements.txt > requirements-github.txt || true \
+    && pip freeze | grep -E "^(torch|torchaudio|torchvision|nvidia-|triton)" > /tmp/constraints.txt \
+    && pip install --no-cache-dir -c /tmp/constraints.txt -r requirements-filtered.txt \
+    && pip install --no-cache-dir --no-deps --no-build-isolation openai-whisper==20231117 \
+    && pip install --no-cache-dir tiktoken more-itertools numba \
+    && if [ -s requirements-github.txt ]; then pip install --no-cache-dir --force-reinstall --no-deps -r requirements-github.txt; fi \
+    && rm requirements-filtered.txt requirements-github.txt /tmp/constraints.txt
+
+
+# ============================================================================
+# Stage 2: Runtime
+# ============================================================================
+FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu22.04
+
+WORKDIR /app
+
+# Runtime dependencies only (no compilers, no dev headers)
+# wget + curl + gpg are installed temporarily for Piper + Node.js downloads, then removed
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.11 \
+    python3.11-venv \
+    ffmpeg \
+    libsndfile1 \
+    libportaudio2 \
+    libgomp1 \
+    espeak-ng \
+    wget \
+    curl \
+    gnupg \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Node.js is required for MCP stdio servers (npx)
+RUN mkdir -p /etc/apt/keyrings \
+    && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
+    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_20.x nodistro main" > /etc/apt/sources.list.d/nodesource.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+# Make python3.11 the default
+RUN update-alternatives --install /usr/bin/python python /usr/bin/python3.11 1 \
+    && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 1
+
+# Copy Python virtual environment from builder
+COPY --from=builder /opt/venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+ENV PYTHONUNBUFFERED=1
+
+# Piper TTS Binary (architecture-aware)
+RUN ARCH=$(uname -m) && \
+    if [ "$ARCH" = "aarch64" ]; then \
+        PIPER_ARCH="arm64"; \
+    elif [ "$ARCH" = "x86_64" ]; then \
+        PIPER_ARCH="amd64"; \
+    else \
+        echo "Unsupported architecture: $ARCH" && exit 1; \
+    fi && \
+    wget -q https://github.com/rhasspy/piper/releases/download/v1.2.0/piper_${PIPER_ARCH}.tar.gz \
+    && tar -xzf piper_${PIPER_ARCH}.tar.gz \
+    && mv piper/piper /usr/local/bin/ \
+    && mv piper/lib* /usr/local/lib/ 2>/dev/null || true \
+    && chmod +x /usr/local/bin/piper \
+    && rm -f /usr/lib/x86_64-linux-gnu/libespeak-ng.so.1* \
+    && ln -sf /usr/lib/x86_64-linux-gnu/espeak-ng-data /usr/share/espeak-ng-data \
+    && ldconfig \
+    && rm -rf piper piper_${PIPER_ARCH}.tar.gz
+
+# Piper Voice Model (German - thorsten high quality)
+RUN mkdir -p /usr/share/piper/voices \
+    && cd /usr/share/piper/voices \
+    && wget -q https://huggingface.co/rhasspy/piper-voices/resolve/main/de/de_DE/thorsten/high/de_DE-thorsten-high.onnx \
+    && wget -q https://huggingface.co/rhasspy/piper-voices/resolve/main/de/de_DE/thorsten/high/de_DE-thorsten-high.onnx.json
+
+# Remove wget after downloads complete (security hardening)
+RUN apt-get purge -y wget && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
+
+# Pre-install MCP stdio server packages (avoids npx download delay on first use)
+RUN npm install -g n8n-mcp@latest
+
+# App Code
+COPY . .
+
+# Verify CUDA is available
+RUN python -c "import torch; print(f'CUDA available: {torch.cuda.is_available()}')"
+
+# Health check (using Python's built-in urllib, no external tools needed)
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"
+
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]

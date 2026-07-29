@@ -1,0 +1,336 @@
+"""
+Action Executor - Führt erkannte Intents aus
+
+All external integrations (Home Assistant, n8n, camera, weather, search, etc.)
+are executed via MCP servers. Only internal intents (knowledge/RAG, general
+conversation) have dedicated handlers here.
+"""
+from loguru import logger
+
+
+class ActionExecutor:
+    """Führt Intents aus und gibt Ergebnisse zurück"""
+
+    def __init__(self, mcp_manager=None, session_id: str | None = None):
+        # MCP system (handles HA, n8n, camera, weather, search, news, etc.)
+        self.mcp_manager = mcp_manager
+        # Chat session id (WebSocket session), used by ownership-sensitive
+        # internal tools like ``forward_attachment_to_paperless`` to scope
+        # DB lookups to the user's own conversation. Optional for backwards
+        # compatibility with callers that don't carry session context.
+        self.session_id = session_id
+
+    async def execute(
+        self,
+        intent_data: dict,
+        user_permissions: list[str] | None = None,
+        user_id: int | None = None,
+        progress_sink=None,
+    ) -> dict:
+        """
+        Führt einen Intent aus
+
+        Args:
+            intent_data: {
+                "intent": "mcp.<namespace>.<tool>",
+                "parameters": {...},
+                "confidence": 0.9
+            }
+            user_permissions: User's permission strings for MCP access control.
+                None means no auth / allow all (backwards-compatible).
+            user_id: Authenticated user ID. Passed to MCP tools as user_id
+                for per-user filtering (e.g. calendar visibility).
+            progress_sink: Optional async `dict -> None` callback for live
+                progress relay. F4c forwards federation ProgressChunks
+                to the chat WebSocket through this sink. Ignored by
+                non-federation paths.
+
+        Returns:
+            {
+                "success": bool,
+                "message": str,
+                "data": {...}
+            }
+        """
+        intent = intent_data.get("intent", "general.conversation")
+        parameters = intent_data.get("parameters", {})
+        confidence = intent_data.get("confidence", 0.0)
+
+        logger.info(f"🎯 Executing intent: {intent} (confidence: {confidence:.2f})")
+        logger.debug(f"Parameters: {parameters}")
+
+        # Internal intents (no MCP equivalent)
+        if intent.startswith("knowledge."):
+            return await self._execute_knowledge(intent, parameters, user_id=user_id)
+        elif intent == "general.conversation":
+            return {
+                "success": True,
+                "message": "Normal conversation - no action needed",
+                "action_taken": False
+            }
+
+        # Platform-owned internal tool: knowledge base RAG search.
+        if intent == "internal.knowledge_search":
+            from services.knowledge_tool import knowledge_search
+            return await knowledge_search(parameters)
+
+        # Platform-owned internal tool: enumerate the asker's own memories
+        # (no vector threshold) for broad self-knowledge queries. `user_id` is
+        # injected from the authenticated context — never from LLM params — so
+        # the tool only ever reads the current user's own memories.
+        if intent == "internal.list_my_memories":
+            from services.memory_list_tool import list_my_memories
+            return await list_my_memories(parameters, user_id=user_id)
+
+        # Platform-owned internal tool: read-only ingest → KB → Paperless status.
+        # Aggregate counts only; user_id injected for symmetry (unused today).
+        if intent == "internal.ingest_status":
+            from services.kb_maintenance_tool import ingest_status
+            return await ingest_status(parameters, user_id=user_id)
+
+        # Read-only: list completed docs that have no chunks, BY NAME.
+        if intent == "internal.list_chunkless_documents":
+            from services.kb_maintenance_tool import list_chunkless_documents
+            return await list_chunkless_documents(parameters, user_id=user_id)
+
+        # Platform-owned internal tool: reindex completed docs that have 0 chunks
+        # (purge + rebuild via the user_reindex worker path). Write/maintenance —
+        # gated on Permission.RAG_MANAGE, so user_permissions is injected here (the
+        # tool refuses an authenticated low-privilege caller; auth-off is allowed).
+        if intent == "internal.reindex_documents":
+            from services.kb_maintenance_tool import reindex_documents
+            return await reindex_documents(
+                parameters, user_id=user_id, user_permissions=user_permissions
+            )
+
+        # Platform-owned internal tool: forward a chat attachment to Paperless.
+        # The agent passes only the attachment_id; the tool reads real file
+        # bytes from storage and calls mcp.paperless.upload_document under the
+        # hood. This removes the base64-hallucination surface the LLM had when
+        # it saw mcp.paperless.upload_document directly.
+        #
+        # ``session_id`` is forwarded so the tool can scope the DB lookup to
+        # the current user's conversation — prevents a crafted prompt from
+        # addressing an attachment uploaded in someone else's session.
+        if intent == "internal.forward_attachment_to_paperless":
+            from services.chat_upload_tool import forward_attachment_to_paperless
+            return await forward_attachment_to_paperless(
+                parameters,
+                mcp_manager=self.mcp_manager,
+                session_id=self.session_id,
+                user_id=user_id,
+            )
+
+        # Platform-owned internal tool: interactive folder-ingest. The agent
+        # passes a file ``path`` on a watched share; the tool pulls the bytes
+        # through the filesystem MCP (truncate=False) and runs them through the
+        # same ingest bridge as the REST push path. mcp_manager + the
+        # authenticated user_id (the file's owner) are injected here.
+        if intent == "internal.ingest_file":
+            from services.folder_ingest_tool import ingest_file
+            return await ingest_file(
+                parameters,
+                mcp_manager=self.mcp_manager,
+                user_id=user_id,
+            )
+
+        # Paperless commit (second half of the two-tool confirm flow).
+        # Reads a pending-confirm row created by forward_attachment_to_paperless
+        # during the cold-start window (first N uploads) and finalises the
+        # upload on user "ja" / aborts on "nein". See
+        # docs/design/paperless-llm-metadata.md § Confirm flow state machine.
+        if intent == "internal.paperless_commit_upload":
+            from services.paperless_commit_tool import paperless_commit_upload
+            return await paperless_commit_upload(
+                parameters,
+                mcp_manager=self.mcp_manager,
+                session_id=self.session_id,
+                user_id=user_id,
+            )
+
+        # Platform-owned Gen-UI widget tools: the agent renders a table / list
+        # widget from data it computed, or a weather widget from the Open-Meteo
+        # MCP. Each returns data={"artifacts": [...]}, which the chat handler
+        # collects from the tool result and emits. weather_widget needs the MCP
+        # manager (injected here, like ingest_file); the render tools are pure
+        # validation.
+        if intent == "internal.render_table":
+            from services.widget_tools import render_table
+            return await render_table(parameters)
+        if intent == "internal.render_list":
+            from services.widget_tools import render_list
+            return await render_list(parameters)
+        if intent == "internal.weather_widget":
+            from services.widget_tools import weather_widget
+            return await weather_widget(parameters, mcp_manager=self.mcp_manager)
+
+        # Other `internal.*` intents (room resolution, media playback,
+        # presence, radio) live in ha_glue and are dispatched via the
+        # `execute_tool` hook. Platform-only deploys without ha_glue fall
+        # through to the "Unknown intent" response below, which is the
+        # correct behavior.
+        if intent.startswith("internal."):
+            from utils.hooks import run_hooks
+            hook_results = await run_hooks(
+                "execute_tool",
+                intent=intent,
+                parameters=parameters,
+                user_permissions=user_permissions,
+                user_id=user_id,
+            )
+            if hook_results:
+                return hook_results[0]
+            return {
+                "success": False,
+                "message": f"Internal tool not available on this deploy: {intent}",
+                "action_taken": False,
+            }
+
+        # MCP tool intents (mcp.* prefix — handles HA, n8n, weather, search, etc.)
+        if self.mcp_manager and intent.startswith("mcp."):
+            logger.info(f"🔌 Executing MCP tool: {intent}")
+            from utils.hooks import run_hooks
+            from utils.voice_context import voice_originated
+
+            # Plugin gate: ``verify_tool_call`` runs BEFORE ``pre_mcp_call``.
+            # Plugins (e.g. Reva's voice-2FA destructive-tool gate) may
+            # short-circuit the MCP call by returning an abort sentinel.
+            # Param repair via ``pre_mcp_call`` is wasted work if the call
+            # is going to be aborted, and the audit row should log what
+            # the LLM intended (pre-rewrite), not the corrected version.
+            voice_flag = voice_originated.get()
+            verify_results = await run_hooks(
+                "verify_tool_call",
+                intent=intent,
+                parameters=parameters,
+                user_id=user_id,
+                voice_originated=voice_flag,
+            )
+            for verdict in verify_results:
+                if isinstance(verdict, dict) and verdict.get("abort") is True:
+                    logger.info(
+                        f"🛑 verify_tool_call aborted {intent} "
+                        f"(voice_originated={voice_flag})"
+                    )
+                    user_response = verdict.get("user_response", "")
+                    # Adaptive Card dict OR plain string. Both flow back
+                    # into the agent loop as the tool result; downstream
+                    # rendering is the chat handler's job.
+                    #
+                    # success=False is intentional: the agent loop must
+                    # NOT chain another tool call thinking the original
+                    # succeeded. The user response IS the operation's
+                    # outcome — a confirmation prompt — not a delivered
+                    # action. action_taken=False reinforces this for the
+                    # legacy execution-state signal.
+                    return {
+                        "success": False,
+                        "message": user_response if isinstance(user_response, str) else "",
+                        "data": user_response if isinstance(user_response, dict) else None,
+                        "action_taken": False,
+                        "verify_aborted": True,
+                    }
+
+            # Plugin pre-call rewrite. Plugins may repair malformed LLM
+            # tool calls here (e.g. substitute a release id when the LLM
+            # passed a title). First well-shaped non-None dict replaces
+            # parameters; everything else is ignored.
+            pre_call_results = await run_hooks(
+                "pre_mcp_call",
+                intent=intent,
+                parameters=parameters,
+                user_id=user_id,
+            )
+            for rewritten in pre_call_results:
+                if isinstance(rewritten, dict):
+                    parameters = rewritten
+                    break
+            # `user_id` is passed as a kwarg to `execute_tool()` (used for
+            # permission checks + audit), NOT merged into `parameters`. MCP
+            # tools have strict Pydantic schemas; every unknown key triggers
+            # `Unexpected keyword argument` and the call fails. This was the
+            # invisible-until-auth bug: when JWT auth finally returned a real
+            # int user_id, every MCP call that used to succeed with
+            # `user_id=None` started failing. Fix previously landed on
+            # `feat/web-chat-v2` (f45c98e) but never made it to main — this
+            # cherry-picks it up. See the ws-auth and /api/auth/status PRs
+            # (ebongard/renfield#364 + #365 + #366) for the sibling half-merged
+            # fixes from the same branch.
+            return await self.mcp_manager.execute_tool(
+                intent, parameters, user_permissions=user_permissions,
+                user_id=user_id, progress_sink=progress_sink,
+            )
+
+        # Plugin tool dispatch — plugins can register custom tool handlers
+        from utils.hooks import run_hooks
+        hook_results = await run_hooks(
+            "execute_tool", intent=intent, parameters=parameters,
+            user_permissions=user_permissions, user_id=user_id,
+        )
+        if hook_results:
+            return hook_results[0]
+
+        # Unknown intent
+        return {
+            "success": False,
+            "message": f"Unknown intent: {intent}",
+            "action_taken": False
+        }
+
+    async def _execute_knowledge(
+        self, intent: str, parameters: dict, user_id: int | None = None,
+    ) -> dict:
+        """Wissensdatenbank-Aktionen ausführen (RAG)"""
+        query = parameters.get("query") or parameters.get("question") or parameters.get("text", "")
+
+        if not query:
+            return {
+                "success": False,
+                "message": "Keine Suchanfrage angegeben",
+                "action_taken": False
+            }
+
+        try:
+            from services.database import AsyncSessionLocal
+            from services.rag_service import RAGService
+
+            async with AsyncSessionLocal() as db:
+                rag = RAGService(db)
+                results = await rag.search(query=query, top_k=5, user_id=user_id)
+
+            if results:
+                # Build context from search results
+                context_parts = []
+                for r in results:
+                    _sim = r.get("similarity", 0)
+                    content = r.get("chunk", {}).get("content", "") if isinstance(r.get("chunk"), dict) else r.get("content", "")
+                    source = r.get("document", {}).get("filename", "") if isinstance(r.get("document"), dict) else r.get("filename", "")
+                    if content:
+                        context_parts.append(f"[{source}] {content[:500]}")
+
+                return {
+                    "success": True,
+                    "message": f"Ergebnisse aus der Wissensdatenbank ({len(results)} Treffer)",
+                    "action_taken": True,
+                    "data": {
+                        "query": query,
+                        "results_count": len(results),
+                        "context": "\n\n".join(context_parts[:5])
+                    }
+                }
+            else:
+                return {
+                    "success": True,
+                    "message": f"Keine Ergebnisse in der Wissensdatenbank für: {query}",
+                    "action_taken": True,
+                    "empty_result": True,
+                    "data": {"query": query, "results_count": 0}
+                }
+
+        except Exception as e:
+            logger.error(f"❌ Error executing knowledge action: {e}")
+            return {
+                "success": False,
+                "message": f"Fehler bei der Wissensdatenbank-Suche: {e!s}",
+                "action_taken": False
+            }

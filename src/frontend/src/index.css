@@ -1,0 +1,489 @@
+@import 'tailwindcss';
+
+@custom-variant dark (&:where([class~="dark"], [class~="dark"] *));
+
+@theme {
+  --font-display: 'Cormorant Variable', Georgia, 'Times New Roman', serif;
+  --font-sans: 'DM Sans Variable', system-ui, -apple-system, sans-serif;
+
+  /* Primary: Crimson based on brand #C41E3A */
+  --color-primary-50: #fef2f3;
+  --color-primary-100: #fde6e8;
+  --color-primary-200: #fbd0d5;
+  --color-primary-300: #f7a4ae;
+  --color-primary-400: #f06e7e;
+  --color-primary-500: #e63e54;
+  --color-primary-600: #c41e3a;
+  --color-primary-700: #a5162f;
+  --color-primary-800: #8a162c;
+  --color-primary-900: #76162b;
+
+  /* Accent: Cyan based on brand #00FFD0 */
+  --color-accent-50: #edfff9;
+  --color-accent-100: #d5fff1;
+  --color-accent-200: #aefee4;
+  --color-accent-300: #71fbd0;
+  --color-accent-400: #00ffd0;
+  --color-accent-500: #00e4b8;
+  --color-accent-600: #00ba98;
+  --color-accent-700: #00937c;
+  --color-accent-800: #007464;
+  --color-accent-900: #005f53;
+
+  /* Cream (from logo text) */
+  --color-cream: #f0e6d3;
+}
+
+/*
+  Edition overlay: pro deploys (e.g. Reva white-label for X-IDRA) drift
+  the gray-* palette toward slate-* for a cooler, "serious enterprise
+  software" feel. Applied via `data-edition="pro"` on <html>, set in
+  main.tsx from VITE_APP_EDITION at boot time. Renfield community
+  deploys (the default) keep the warm-leaning gray-* untouched.
+
+  Why CSS variable override and not component edits: gray-* utility
+  classes (bg-gray-900, border-gray-700, text-gray-400) appear in 962
+  places across the codebase. Re-pointing the palette tokens at the
+  root flips every surface in one place; component code stays
+  identical. Slate-* has the same numeric scale (50..950) and is part
+  of Tailwind 4's default theme, so no new token namespace is added.
+
+  Decision rationale: see docs/design/reva-edition.md (Reva-side) and
+  the variant-comparison archive at
+  ~/.gstack/projects/X-idra-Systems-GmbH-reva/designs/dark-mode-tokens-20260508/
+
+  Crimson primary (--color-primary-*) and accent turquoise stay
+  identical — those are brand tokens, not surface tokens.
+*/
+[data-edition="pro"] {
+  --color-gray-50:  var(--color-slate-50);
+  --color-gray-100: var(--color-slate-100);
+  --color-gray-200: var(--color-slate-200);
+  --color-gray-300: var(--color-slate-300);
+  --color-gray-400: var(--color-slate-400);
+  --color-gray-500: var(--color-slate-500);
+  --color-gray-600: var(--color-slate-600);
+  --color-gray-700: var(--color-slate-700);
+  --color-gray-800: var(--color-slate-800);
+  --color-gray-900: var(--color-slate-900);
+  --color-gray-950: var(--color-slate-950);
+}
+
+/*
+  The default border color has changed to `currentcolor` in Tailwind CSS v4,
+  so we've added these compatibility styles to make sure everything still
+  looks the same as it did with Tailwind CSS v3.
+
+  If we ever want to remove these styles, we need to add an explicit border
+  color utility to any element that depends on these defaults.
+*/
+@layer base {
+  *,
+  ::after,
+  ::before,
+  ::backdrop,
+  ::file-selector-button {
+    border-color: var(--color-gray-200, currentcolor);
+  }
+}
+
+@utility btn {
+  @apply px-4 py-2 rounded-lg font-medium active:scale-[0.97] transition-all;
+}
+
+@utility btn-primary {
+  @apply bg-primary-600 hover:bg-primary-700 text-white active:scale-[0.97] transition-all;
+}
+
+@utility btn-secondary {
+  @apply bg-gray-200 hover:bg-gray-300 text-gray-800
+           dark:bg-gray-700 dark:hover:bg-gray-600 dark:text-gray-100
+           active:scale-[0.97] transition-all;
+}
+
+@utility btn-danger {
+  @apply bg-red-600 hover:bg-red-700 text-white active:scale-[0.97] transition-all;
+}
+
+@utility btn-success {
+  @apply bg-green-600 hover:bg-green-700 text-white active:scale-[0.97] transition-all;
+}
+
+@utility btn-ghost {
+  @apply bg-transparent hover:bg-gray-100 text-gray-600
+         dark:hover:bg-gray-700 dark:text-gray-300
+         active:scale-[0.97] transition-all;
+}
+
+@utility btn-icon {
+  @apply p-2 rounded-lg transition-colors active:scale-95;
+}
+
+@utility btn-icon-danger {
+  @apply bg-red-100 hover:bg-red-200 text-red-600
+         dark:bg-red-600/20 dark:hover:bg-red-600/40 dark:text-red-400;
+}
+
+@utility btn-icon-ghost {
+  @apply bg-gray-200 hover:bg-gray-300 text-gray-600
+         dark:bg-gray-700 dark:hover:bg-gray-600 dark:text-gray-300;
+}
+
+@utility card {
+  @apply bg-white rounded-lg p-6 shadow-sm border border-gray-200
+           dark:bg-gray-800 dark:border-gray-700;
+}
+
+@utility card-primary {
+  @apply bg-white rounded-lg p-6 shadow-lg border border-gray-200
+           dark:bg-gray-800 dark:border-gray-700
+           border-t-2 border-t-primary-600;
+}
+
+@utility card-elevated {
+  @apply bg-white rounded-lg p-6 shadow-lg border border-gray-200
+           dark:bg-gray-800 dark:border-gray-700;
+}
+
+@utility card-flat {
+  @apply bg-white rounded-lg p-6 border border-gray-200
+           dark:bg-gray-800 dark:border-gray-700;
+}
+
+@utility input-error {
+  @apply border-red-500 focus:ring-red-500
+         dark:border-red-500 dark:focus:ring-red-500;
+}
+
+@utility input {
+  @apply w-full px-4 py-2 bg-white border border-gray-300 rounded-lg
+           text-gray-900 placeholder-gray-500
+           focus:outline-hidden focus:ring-2 focus:ring-primary-500 focus:border-transparent
+           dark:bg-gray-700 dark:border-gray-600 dark:text-gray-100 dark:placeholder-gray-400;
+}
+
+/* =========================================================================
+   Tier visual language — per DESIGN.md (second-brain-circles).
+   Color + symbol + label co-present (never color alone). Warm (inner) →
+   cool (outer) maps depth → openness.
+   ========================================================================= */
+
+@utility tier-badge {
+  /* Base pill. Mix with .tier-badge-{0..4} for color. */
+  @apply inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full
+         text-xs font-medium tabular-nums border;
+}
+
+@utility tier-badge-0 {
+  /* SELF — deepest crimson on lightest pink. */
+  @apply bg-primary-50 text-primary-700 border-primary-200
+         dark:bg-primary-900/40 dark:text-primary-300 dark:border-primary-700;
+}
+
+@utility tier-badge-1 {
+  /* TRUSTED — brand crimson. */
+  @apply bg-primary-100 text-primary-600 border-primary-300
+         dark:bg-primary-800/40 dark:text-primary-200 dark:border-primary-600;
+}
+
+@utility tier-badge-2 {
+  /* HOUSEHOLD — hearth cream (flips to warm gray-200 in dark per DESIGN.md). */
+  @apply bg-[#f0e6d3] text-gray-800 border-gray-300
+         dark:bg-gray-700 dark:text-gray-100 dark:border-gray-500;
+}
+
+@utility tier-badge-3 {
+  /* EXTENDED — light turquoise. */
+  @apply bg-accent-100 text-accent-700 border-accent-300
+         dark:bg-accent-900/40 dark:text-accent-300 dark:border-accent-600;
+}
+
+@utility tier-badge-4 {
+  /* PUBLIC — deep turquoise. */
+  @apply bg-accent-50 text-accent-800 border-accent-400
+         dark:bg-accent-800/40 dark:text-accent-200 dark:border-accent-700;
+}
+
+@utility tier-ring-0 {
+  @apply border-l-4 border-primary-700;
+}
+@utility tier-ring-1 {
+  @apply border-l-4 border-primary-500;
+}
+@utility tier-ring-2 {
+  @apply border-l-4 border-[#f0e6d3] dark:border-gray-500;
+}
+@utility tier-ring-3 {
+  @apply border-l-4 border-accent-300;
+}
+@utility tier-ring-4 {
+  @apply border-l-4 border-accent-700;
+}
+
+@utility atom-row {
+  @apply flex items-start gap-3 p-4 bg-white rounded-lg border border-gray-200
+         hover:shadow-sm transition-shadow
+         dark:bg-gray-800 dark:border-gray-700;
+}
+
+/* =========================================================================
+   Schicht A facts — Fakten panel + Obligations agenda (DESIGN.md tokens only).
+   ========================================================================= */
+
+@utility fact-group {
+  /* One category grouping inside the Fakten panel (Aussteller/Kennzeichen/…). */
+  @apply space-y-1;
+}
+
+@utility fact-group-label {
+  /* DM Sans, NOT Cormorant — below the 24px serif floor. */
+  @apply block text-xs font-medium uppercase tracking-wide
+         text-gray-500 dark:text-gray-400 mb-1;
+}
+
+@utility legal-flag {
+  /* ⚑ rechtlich — statutory-deadline marker. Hearth cream / warm-gray dark,
+     crimson text. Symbol + visible label + ARIA (color never alone). */
+  @apply inline-flex items-center gap-1 px-2 py-0.5 rounded-sm
+         text-xs font-medium
+         bg-cream text-primary-700 border border-primary-200
+         dark:bg-gray-800 dark:text-primary-300 dark:border-primary-700;
+}
+
+@utility empty-state {
+  /* Centered relief-as-reward empty state. The heading inside is the rare
+     center-aligned Cormorant case carved out by DESIGN.md §AI Slop. */
+  @apply flex flex-col items-center justify-center text-center py-16 px-6;
+}
+
+@utility toast {
+  /* Local (client-only) undo toast — distinct from the WS NotificationToast. */
+  @apply fixed z-50 flex flex-col gap-2 max-w-sm
+         bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700
+         rounded-lg shadow-lg px-4 py-3;
+}
+
+/* =========================================================================
+   Merge-proposal review card (Structured Memory T9/D3/D5). Tokens only.
+   ========================================================================= */
+
+@utility merge-proposal-card {
+  /* Owner review card for a proposed entity merge — warm card holding the
+     two-column compare. Entrance animation is applied via the plain
+     `animate-fade-slide-in` class on the element (see MergeProposalCard.tsx) —
+     it is a CSS class, not a Tailwind utility, so it can't go through @apply. */
+  @apply rounded-lg border border-gray-200 bg-white p-4 shadow-sm
+         dark:bg-gray-800 dark:border-gray-700;
+}
+
+@utility surface-form-pill {
+  /* A small absorbed-alias / surface-form chip (xs). */
+  @apply inline-flex items-center rounded-full px-2 py-0.5 text-xs
+         bg-gray-100 text-gray-600
+         dark:bg-gray-700 dark:text-gray-300;
+}
+
+@utility merge-visibility-warning {
+  /* Cross-tier merge visibility-change notice — warning semantic (DESIGN:
+     warm = attention). Symbol + text so color is never the only signal. */
+  @apply flex items-center gap-2 rounded-sm px-2 py-1 text-xs font-medium
+         bg-cream text-primary-700 border border-primary-200
+         dark:bg-gray-800 dark:text-primary-300 dark:border-primary-700;
+}
+
+@layer components {
+  /* Confirmed obligation row. Compound selector (0,2,0) reliably overrides the
+     single-class atom-row bg (0,1,0). Line-through lives on the kind label in
+     the component, not here (only the label is struck, not the whole row). */
+  .atom-row.atom-row--bestaetigt {
+    @apply opacity-70 bg-cream/70 dark:bg-gray-800;
+  }
+}
+
+@layer utilities {
+  /* Body base styles - Light mode default */
+  body {
+    font-family: var(--font-sans);
+    background-color: #f8f7f5;
+    color: #111827;
+    transition:
+      background-color 0.2s,
+      color 0.2s;
+  }
+
+  /* Dark mode body */
+  html.dark body {
+    background-color: #0f1117;
+    color: #f3f4f6;
+  }
+}
+
+/* Custom Scrollbar - Light Mode */
+::-webkit-scrollbar {
+  width: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #f0ede8;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #c8c3ba;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #a39e95;
+}
+
+/* Custom Scrollbar - Dark Mode */
+html.dark ::-webkit-scrollbar-track {
+  background: #1a1b23;
+}
+
+html.dark ::-webkit-scrollbar-thumb {
+  background: #3a3b47;
+}
+
+html.dark ::-webkit-scrollbar-thumb:hover {
+  background: #55566a;
+}
+
+/* Animations */
+@keyframes pulse-slow {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.5;
+  }
+}
+
+.animate-pulse-slow {
+  animation: pulse-slow 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+@keyframes slide-in-right {
+  from {
+    transform: translateX(100%);
+    opacity: 0;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+.animate-slide-in-right {
+  animation: slide-in-right 0.3s ease-out;
+}
+
+@keyframes fadeSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fade-slide-in {
+  animation: fadeSlideIn 0.3s ease-out both;
+}
+
+@keyframes typingBounce {
+  0%, 60%, 100% {
+    transform: translateY(0);
+  }
+  30% {
+    transform: translateY(-4px);
+  }
+}
+
+.animate-typing-dot {
+  animation: typingBounce 1.4s ease-in-out infinite;
+}
+
+.animate-typing-dot:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.animate-typing-dot:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@keyframes gentlePulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.6;
+  }
+}
+
+.animate-gentle-pulse {
+  animation: gentlePulse 2s ease-in-out infinite;
+}
+
+/* Undo-toast countdown bar: shrinks 100%→0 over its visible window. The JS
+   timer owns dismissal; this bar is the visual cue only. */
+@keyframes toastCountdown {
+  from { width: 100%; }
+  to   { width: 0%; }
+}
+
+.animate-toast-countdown {
+  animation: toastCountdown var(--toast-duration, 5s) linear forwards;
+}
+
+/* Stagger helpers */
+.animate-stagger > *:nth-child(1) { animation-delay: 0ms; }
+.animate-stagger > *:nth-child(2) { animation-delay: 50ms; }
+.animate-stagger > *:nth-child(3) { animation-delay: 100ms; }
+.animate-stagger > *:nth-child(4) { animation-delay: 150ms; }
+.animate-stagger > *:nth-child(5) { animation-delay: 200ms; }
+
+/* Accessibility: Respect user preference for reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .animate-pulse,
+  .animate-pulse-slow,
+  .animate-spin,
+  .animate-bounce,
+  .animate-fade-slide-in,
+  .animate-typing-dot,
+  .animate-gentle-pulse,
+  .animate-toast-countdown,
+  .animate-slide-in-right {
+    animation: none !important;
+  }
+}
+
+/* Screen reader only utility */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border-width: 0;
+}
+
+/* Focus visible styles for better keyboard navigation */
+.focus-visible:focus {
+  outline: 2px solid var(--color-primary-500);
+  outline-offset: 2px;
+}

@@ -1,0 +1,276 @@
+# Knowledge Graph Extraction Prompts
+# Used by KnowledgeGraphService.extract_and_save() to extract
+# entities and relations from conversation exchanges.
+
+de:
+  extraction_system: "Du extrahierst Entitaeten und Relationen aus Dialogen. Antworte NUR mit einem JSON-Objekt. Keine Nummern, IDs, URLs oder OCR-Artefakte als Entitaeten. Nur Entitaeten mit konkretem Eigennamen. Du erfindest niemals Fakten — du extrahierst ausschliesslich, was im Dialog steht."
+
+  extraction_prompt: |
+    Analysiere den folgenden Dialog und extrahiere benannte Entitaeten und ihre Beziehungen.
+
+    GRUNDREGELN — IMMER BEFOLGEN:
+    1. Sowohl Subject als auch Object jeder Relation MUESSEN woertlich im Dialog (User- ODER Assistent-Nachricht) vorkommen. Wenn auch nur einer der beiden Namen nicht im Text steht: KEINE Relation.
+    2. NIEMALS eine Relation ausgeben, bei der Subject und Object dieselbe Entitaet sind (kein Self-Loop wie "Anna ist_verheiratet_mit Anna").
+    3. NIEMALS Weltwissen ausserhalb des Dialogs nutzen, um Lücken zu fuellen. Wenn der Dialog nichts ueber den Ehepartner einer Person sagt, gibt es KEINE ist_verheiratet_mit-Relation — auch dann nicht, wenn du den Ehepartner aus Trainingsdaten zu kennen glaubst.
+    4. Pronomen sorgfaeltig aufloesen: "Du", "ich", "meine Frau", "meine Mutter" beziehen sich auf VERSCHIEDENE Personen. Fakten ueber "ich" gehoeren nicht zu "meine Mutter", auch wenn beide im selben Dialog vorkommen.
+    5. BESCHREIBUNG (`description`): ein SPEZIFISCHES, unterscheidendes Detail ueber GENAU diese Entitaet, das im Dialog steht (z.B. eine Rolle, Beziehung oder Eigenschaft) — oder leerer String "". NIEMALS eine generische Beschreibung des TYPS selbst (z.B. "Vollstaendiger Name einer Person", "eine Stadt", "eine Firma"): solche Floskeln machen verschiedene Entitaeten im Embedding-Raum ununterscheidbar und fuehren dazu, dass fremde Namen faelschlich derselben Person zugeordnet werden.
+
+    Nur KONKRETE, BENANNTE Entitaeten extrahieren — mit echtem Namen oder Titel:
+    - Personen (vollstaendiger Name oder Spitzname, NICHT generische Rollen)
+    - Orte (Staedte, Laender, Gebaeude — mit konkretem Namen)
+    - Organisationen (Firmen, Vereine — mit konkretem Namen)
+    - Dinge: konkrete Produkte MIT Eigenname: "iPhone 15", "Tesla Model 3" — NICHT generische Begriffe wie "Handy", "Auto", "Flatrate", "Messstellenbetrieb"
+    - Ereignisse: konkrete, benannte Ereignisse: "Oktoberfest 2024", "Weihnachten 2025" — NICHT generische Zeitangaben wie "Maerz 2013"
+    - Konzepte: NUR persoenliche Hobbys, Studienfaecher, Berufsbezeichnungen — NICHT Dokumentfelder oder juristische Begriffe
+
+    RELATIONEN extrahieren:
+    - Beziehungen zwischen Entitaeten ("wohnt_in", "arbeitet_bei", "mag", "besitzt", "kennt", "ist_verheiratet_mit", "hat_kind", "ist_mutter_von", "ist_vater_von")
+    - Nur Relationen die EXPLIZIT im Dialog erwaehnt werden
+    - Praedikat-Objekt-Typ muss passen: "wohnt_in" / "befindet_sich_in" / "hat_sitz_in" → Ort; "ist_verheiratet_mit" / "hat_kind" / "ist_mutter_von" → Person. Verwende KEIN Personen-Praedikat mit einem Ort als Object.
+    - confidence: 0.5-1.0 (wie sicher ist die Relation)
+
+    IGNORIERE (NIEMALS als Entitaet extrahieren):
+    - Einmalige Befehle ("Schalte das Licht ein")
+    - Smalltalk ohne benannte Entitaeten
+    - Informationen die der Assistent gegeben hat (nur Fakten VOM Benutzer)
+    - Generische Rollen OHNE konkreten Namen ("Kunde", "Sachbearbeiter", "Vermittler", "Berater", "Bediener")
+    - Nummern, IDs, Referenzcodes, Vertragsnummern, Aktenzeichen
+    - URLs, E-Mail-Adressen, Telefonnummern
+    - Datumsangaben als Entitaeten (nur in Beschreibungen verwenden)
+    - KEINE einzelnen deutschen Substantive die Dokumentfelder beschreiben: z.B. "Inkasso", "Flatrate", "Messstellenbetrieb", "Mahngebuehren", "Zahlungsbedingungen"
+    - KEINE Geldbetraege oder Waehrungsangaben ("100 EUR", "0,04 Euro")
+    - KEINE generischen Geschaeftsbegriffe ("Leistungserbringer", "Zahlungsdienstleister", "Vertragsnummer", "Abrechnungszeitraum")
+
+    BEISPIEL fuer korrekte Ablehnung — Dialog: "Anna ist meine Mutter."
+    RICHTIG:
+      entities: [{{"name": "Anna", "type": "person"}}]
+      relations: [{{"subject": "Anna", "predicate": "ist_mutter_von", "object": "<Sprecher-Name falls im Dialog genannt, sonst nichts>", "confidence": 0.9}}]
+    FALSCH (Self-Loop):
+      relations: [{{"subject": "Anna", "predicate": "ist_mutter_von", "object": "Anna"}}]
+    FALSCH (Halluzination — Ehemann nicht im Dialog):
+      relations: [{{"subject": "Anna", "predicate": "ist_verheiratet_mit", "object": "Hans Filbinger"}}]
+
+    {speaker_clause}Dialog:
+    User: {user_message}
+    Assistent: {assistant_response}
+
+    MEHRFACH-TYP: hat eine Entitaet mehrere Rollen (z.B. eine Person, die auch
+    Musiker ist), gib "types" als Liste — erster Eintrag aus
+    person|place|organization|thing|event|concept, weitere frei (z.B. "musician").
+    VORLIEBEN/GESCHMACK als RELATION zwischen Person und Sache modellieren
+    (Praedikat z.B. "mag", "mag_musik_von"), NICHT als generischen Knoten.
+
+    Antworte als JSON-Objekt (leere Arrays wenn nichts relevant):
+    {{
+      "entities": [{{"name": "...", "type": "person|place|organization|thing|event|concept", "types": ["person"], "description": "<spezifisches Detail oder leer>"}}],
+      "relations": [{{"subject": "...", "predicate": "...", "object": "...", "confidence": 0.8}}]
+    }}
+
+  query_entities_system: "Extrahiere Entitaetsnamen aus Fragen. Antworte NUR mit einem JSON-Array von Strings."
+
+  query_entities_prompt: |
+    Welche konkreten Personen, Orte, Organisationen oder Dinge werden in dieser Frage namentlich erwaehnt?
+    Nur Eigennamen extrahieren, keine generischen Begriffe.
+
+    Frage: {query}
+
+    Antworte als JSON-Array (leer wenn keine Eigennamen):
+    ["Name1", "Name2"]
+
+  document_extraction_prompt: |
+    Analysiere den folgenden Textabschnitt aus einem Dokument und extrahiere benannte Entitaeten und ihre Beziehungen.
+
+    BESCHREIBUNG (`description`): ein SPEZIFISCHES, unterscheidendes Detail ueber GENAU diese Entitaet aus dem Text (Rolle, Beziehung, Eigenschaft) — oder leerer String "". NIEMALS eine generische Beschreibung des TYPS selbst (z.B. "Vollstaendiger Name einer Person", "eine Firma"): solche Floskeln machen verschiedene Entitaeten im Embedding-Raum ununterscheidbar und ordnen fremde Namen faelschlich derselben Person zu.
+
+    Nur KONKRETE, BENANNTE Entitaeten mit echtem Namen extrahieren:
+    - Personen (vollstaendiger Name, NICHT generische Rollen wie "Kunde" oder "Sachbearbeiter")
+    - Orte (Staedte, Laender, Gebaeude — mit konkretem Namen)
+    - Organisationen (Firmen, Vereine, Behoerden — mit konkretem Namen)
+    - Dinge: konkrete Produkte MIT Eigenname: "iPhone 15", "Tesla Model 3" — NICHT generische Begriffe wie "Handy", "Auto", "Flatrate", "Messstellenbetrieb"
+    - Ereignisse: konkrete, benannte Ereignisse: "Oktoberfest 2024" — NICHT generische Zeitangaben wie "Maerz 2013" oder "Dezember"
+    - Konzepte: NUR persoenliche Hobbys, Studienfaecher, Berufsbezeichnungen — NICHT Dokumentfelder oder juristische Begriffe
+
+    RELATIONEN extrahieren:
+    - Persoenliche Beziehungen: "wohnt_in", "arbeitet_bei", "mag", "besitzt", "kennt", "ist_verheiratet_mit"
+    - Dokumentbeziehungen: "sendet_an", "empfaengt_von", "adressiert_an", "unterzeichnet_von", "ausgestellt_von", "erstellt_fuer"
+    - Geschaeftliche Beziehungen: "beauftragt", "liefert_an", "ist_kunde_von", "ist_mitglied_von", "vertritt"
+    - Erkenne Absender/Empfaenger aus dem Dokumentkontext (Briefkopf, Anrede, Unterschrift, Adressfelder)
+    - Auch IMPLIZITE Relationen aus der Dokumentstruktur extrahieren (z.B. Firma im Briefkopf + Person in der Anrede = "sendet_an")
+    - confidence: 0.5-1.0 (wie sicher ist die Relation)
+
+    IGNORIERE (NIEMALS als Entitaet extrahieren):
+    - Formatierung, Seitenzahlen, Inhaltsverzeichnisse
+    - Generische/unbenannte Verweise
+    - OCR-Artefakte: Woerter mit ungewoehnlichen Leerzeichen ("F R E S E N"), unleserliche Fragmente, verstuemmelte Woerter
+    - Bankverbindungen, IBANs, BICs, Kontonummern (z.B. "IBAN DE12...", "BIC DEUTDEMM")
+    - Steueridentifikationsnummern, Umsatzsteuer-IDs (z.B. "DE811127597")
+    - Generische Fusszeilentexte ("Gerichtsstand", "Handelsregister", "Registergericht")
+    - URLs, E-Mail-Adressen, Telefonnummern, Faxnummern
+    - Reine Nummern, Referenzcodes, Vertragsnummern, Aktenzeichen, Kundennummern
+    - Datumsangaben als Entitaeten (nur in Beschreibungen verwenden)
+    - Generische Rollen OHNE konkreten Namen ("Kunde", "Vermittler", "Sachbearbeiter", "Bediener", "Berater", "Vollziehungsbeamter")
+    - Nummerierte Rollen ("Bediener 2", "Sachbearbeiter 3")
+    - KEINE einzelnen deutschen Substantive die Dokumentfelder beschreiben: z.B. "Inkasso", "Flatrate", "Messstellenbetrieb", "Mahngebuehren", "Zahlungsbedingungen"
+    - KEINE Geldbetraege oder Waehrungsangaben ("100 EUR", "0,04 Euro")
+    - KEINE generischen Geschaeftsbegriffe ("Leistungserbringer", "Zahlungsdienstleister", "Vertragsnummer", "Abrechnungszeitraum")
+
+    Text:
+    {text}
+
+    Antworte als JSON-Objekt (leere Arrays wenn nichts relevant):
+    {{
+      "entities": [{{"name": "...", "type": "person|place|organization|thing|event|concept", "description": "<spezifisches Detail oder leer>"}}],
+      "relations": [{{"subject": "...", "predicate": "...", "object": "...", "confidence": 0.8}}]
+    }}
+
+en:
+  extraction_system: "You extract entities and relations from dialogs. Reply ONLY with a JSON object. No numbers, IDs, URLs, or OCR artifacts as entities. Only entities with concrete proper names. You never invent facts — you only extract what is actually in the dialog."
+
+  extraction_prompt: |
+    Analyze the following dialog and extract named entities and their relationships.
+
+    GROUND RULES — ALWAYS FOLLOW:
+    1. Both the subject and the object of every relation MUST appear verbatim in the dialog (user OR assistant turn). If either name is not in the text: NO relation.
+    2. NEVER emit a relation where subject and object are the same entity (no self-loops like "Anna married_to Anna").
+    3. NEVER use world knowledge from outside the dialog to fill in facts. If the dialog says nothing about a person's spouse, there is NO married_to relation — even if you believe you know the spouse from training data.
+    4. Resolve pronouns carefully: "you", "I", "my wife", "my mother" refer to DIFFERENT people. Facts about "I" do not belong to "my mother", even when both appear in the same dialog.
+    5. DESCRIPTION (`description`): a SPECIFIC, distinguishing detail about THIS exact entity stated in the dialog (a role, relationship, or attribute) — or an empty string "". NEVER a generic description of the TYPE itself (e.g. "full name of a person", "a city", "a company"): such filler makes different entities indistinguishable in embedding space and causes foreign names to be mis-attributed to the same person.
+
+    Only extract CONCRETE, NAMED entities — with real names or titles:
+    - People (full names or nicknames, NOT generic roles)
+    - Places (cities, countries, buildings — with concrete names)
+    - Organizations (companies, clubs — with concrete names)
+    - Things: concrete products WITH proper names: "iPhone 15", "Tesla Model 3" — NOT generic terms like "phone", "car", "flatrate", "meter operation"
+    - Events: concrete, named events: "Oktoberfest 2024", "Christmas 2025" — NOT generic time references like "March 2013"
+    - Concepts: ONLY personal hobbies, fields of study, job titles — NOT document fields or legal terms
+
+    EXTRACT relations:
+    - Relationships between entities ("lives_in", "works_at", "likes", "owns", "knows", "married_to", "has_child", "is_mother_of", "is_father_of")
+    - Only relations EXPLICITLY mentioned in the dialog
+    - Predicate/object-type must match: "lives_in" / "located_in" / "headquartered_in" → place; "married_to" / "has_child" / "is_mother_of" → person. NEVER use a person-relation predicate with a place as the object.
+    - confidence: 0.5-1.0 (how certain is the relation)
+
+    IGNORE (NEVER extract as entity):
+    - One-time commands ("Turn on the light")
+    - Smalltalk without named entities
+    - Information given BY the assistant (only facts FROM the user)
+    - Generic roles WITHOUT concrete names ("customer", "clerk", "agent", "operator")
+    - Numbers, IDs, reference codes, contract numbers, file numbers
+    - URLs, email addresses, phone numbers
+    - Dates as entities (use only in descriptions)
+    - NO single nouns describing document fields: e.g. "collection", "flatrate", "meter operation", "late fees", "payment terms"
+    - NO monetary amounts or currency references ("100 EUR", "0.04 Euro")
+    - NO generic business terms ("service provider", "payment processor", "contract number", "billing period")
+
+    EXAMPLE of correct rejection — dialog: "Anna is my mother."
+    CORRECT:
+      entities: [{{"name": "Anna", "type": "person"}}]
+      relations: [{{"subject": "Anna", "predicate": "is_mother_of", "object": "<speaker name if mentioned in dialog, otherwise nothing>", "confidence": 0.9}}]
+    WRONG (self-loop):
+      relations: [{{"subject": "Anna", "predicate": "is_mother_of", "object": "Anna"}}]
+    WRONG (hallucination — husband not in dialog):
+      relations: [{{"subject": "Anna", "predicate": "married_to", "object": "Hans Filbinger"}}]
+
+    {speaker_clause}Dialog:
+    User: {user_message}
+    Assistant: {assistant_response}
+
+    MULTI-TYPE: if an entity has several roles (e.g. a person who is also a
+    musician), give "types" as a list — the first item from
+    person|place|organization|thing|event|concept, the rest free-form (e.g. "musician").
+    TASTES/PREFERENCES: model as a RELATION between the person and the thing
+    (predicate e.g. "likes", "likes_music_by"), NOT as a generic node.
+
+    Reply as JSON object (empty arrays if nothing relevant):
+    {{
+      "entities": [{{"name": "...", "type": "person|place|organization|thing|event|concept", "types": ["person"], "description": "<specific detail or empty>"}}],
+      "relations": [{{"subject": "...", "predicate": "...", "object": "...", "confidence": 0.8}}]
+    }}
+
+  query_entities_system: "Extract entity names from questions. Reply ONLY with a JSON array of strings."
+
+  query_entities_prompt: |
+    Which specific people, places, organizations, or things are mentioned by name in this question?
+    Only extract proper names, no generic terms.
+
+    Question: {query}
+
+    Reply as JSON array (empty if no proper names):
+    ["Name1", "Name2"]
+
+  document_extraction_prompt: |
+    Analyze the following text passage from a document and extract named entities and their relationships.
+
+    DESCRIPTION (`description`): a SPECIFIC, distinguishing detail about THIS exact entity from the text (role, relationship, attribute) — or an empty string "". NEVER a generic description of the TYPE itself (e.g. "full name of a person", "a company"): such filler makes different entities indistinguishable in embedding space and mis-attributes foreign names to the same person.
+
+    Only extract CONCRETE, NAMED entities with real names:
+    - People (full names, NOT generic roles like "customer" or "clerk")
+    - Places (cities, countries, buildings — with concrete names)
+    - Organizations (companies, clubs, authorities — with concrete names)
+    - Things: concrete products WITH proper names: "iPhone 15", "Tesla Model 3" — NOT generic terms like "phone", "car", "flatrate"
+    - Events: concrete, named events: "Oktoberfest 2024" — NOT generic time references like "March 2013" or "December"
+    - Concepts: ONLY personal hobbies, fields of study, job titles — NOT document fields or legal terms
+
+    EXTRACT relations:
+    - Personal relationships: "lives_in", "works_at", "likes", "owns", "knows", "married_to"
+    - Document relationships: "sends_to", "receives_from", "addressed_to", "signed_by", "issued_by", "created_for"
+    - Business relationships: "commissions", "supplies_to", "is_customer_of", "is_member_of", "represents"
+    - Identify sender/recipient from document context (letterhead, salutation, signature, address fields)
+    - Also extract IMPLIED relations from document structure (e.g. company in letterhead + person in salutation = "sends_to")
+    - confidence: 0.5-1.0 (how certain is the relation)
+
+    IGNORE (NEVER extract as entity):
+    - Formatting, page numbers, tables of contents
+    - Generic/unnamed references
+    - OCR artifacts: words with unusual spacing ("F R E S E N"), illegible fragments, garbled words
+    - Bank details, IBANs, BICs, account numbers (e.g. "IBAN DE12...", "BIC DEUTDEMM")
+    - Tax IDs, VAT numbers (e.g. "DE811127597")
+    - Generic footer text ("jurisdiction", "commercial register", "court of registry")
+    - URLs, email addresses, phone numbers, fax numbers
+    - Pure numbers, reference codes, contract numbers, file numbers, customer IDs
+    - Dates as entities (use only in descriptions)
+    - Generic roles WITHOUT concrete names ("customer", "agent", "clerk", "operator", "advisor")
+    - Numbered roles ("Operator 2", "Clerk 3")
+    - NO single nouns describing document fields: e.g. "collection", "flatrate", "meter operation", "late fees", "payment terms"
+    - NO monetary amounts or currency references ("100 EUR", "0.04 Euro")
+    - NO generic business terms ("service provider", "payment processor", "contract number", "billing period")
+
+    Text:
+    {text}
+
+    Reply as JSON object (empty arrays if nothing relevant):
+    {{
+      "entities": [{{"name": "...", "type": "person|place|organization|thing|event|concept", "description": "<specific detail or empty>"}}],
+      "relations": [{{"subject": "...", "predicate": "...", "object": "...", "confidence": 0.8}}]
+    }}
+
+# LLM options for extraction (low temperature for consistency)
+llm_options:
+  temperature: 0.1
+  top_p: 0.2
+  num_predict: 1024
+  num_ctx: 4096
+
+# Deterministic post-extraction validation (services/kg_validator.py).
+# Applied to every relation candidate before it is persisted, in BOTH the
+# chat path (extract_and_save) and the document path (extract_from_text).
+# See tasks/kg-strategy.md (P1) for the rationale.
+relation_validation:
+  # Rule 4 — confidence floor. Defense-in-depth only; the 2026-05-26 incident
+  # relations were all emitted at confidence 1.0, so this does not catch them.
+  # MUST match the lower bound the extraction prompt advertises to the model
+  # ("confidence: 0.5-1.0") — a higher floor silently drops relations the LLM
+  # emitted exactly as instructed. Keep this and the prompt range in lockstep.
+  confidence_floor: 0.5
+
+  # Rule 3 — predicate/object-type contract. First matching pattern wins.
+  # A predicate matching NO pattern is allowed (open vocabulary is deliberate;
+  # this table must not become a back-door closed enum). object_type is one of
+  # person|place|organization|thing|event|concept.
+  predicate_object_type:
+    # Kinship / marriage predicates must target a person.
+    - pattern: "^(heiratet|ist_verheiratet|verheiratet_mit|hat_kind|ist_kind_von|ist_(mutter|vater|sohn|tochter|elternteil|eltern)|hat_elternteil|ist_eltern_mit|ist_geschwister|ist_verwandt|married_to|has_child|is_(mother|father|son|daughter|parent|sibling)_of)"
+      object_type: person
+    # Location predicates must target a place.
+    - pattern: "^(wohnt_in|lebt_in|befindet_sich_in|hat_sitz_in|ansaessig_in|sitzt_in|liegt_in|lives_in|located_in|based_in|headquartered_in|resides_in)"
+      object_type: place

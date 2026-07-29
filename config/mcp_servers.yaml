@@ -1,0 +1,538 @@
+# MCP Server Configuration
+# ========================
+# Define external MCP servers that Renfield connects to as a client.
+# Each server exposes tools that become available to the Agent Loop.
+#
+# Environment variable substitution:
+#   ${VAR}           — Requires VAR to be set
+#   ${VAR:-default}  — Uses "default" if VAR is not set
+#
+# Transport types:
+#   streamable_http  — Modern MCP transport (default)
+#   sse              — Server-Sent Events (legacy)
+#   stdio            — Subprocess with stdin/stdout (requires Node.js)
+#
+# Examples:
+#   Each server can define bilingual examples for the LLM intent prompt.
+#   These help the LLM recognize when to use a server's tools.
+#   examples:
+#     de: ["Beispiel-Anfrage auf Deutsch"]
+#     en: ["Example query in English"]
+#
+# prompt_tools:
+#   Controls which tools appear in the LLM intent prompt.
+#   Only listed tools are shown — all tools remain available for execution.
+#   Omit this field to show all tools of a server in the prompt.
+#   prompt_tools: [tool_name_1, tool_name_2]
+
+servers:
+  # --- Open-Meteo Weather MCP Server ---
+  # Custom Python MCP server with location-based API (no lat/lon needed).
+  # GitHub: https://github.com/ebongard/renfield_mcp_weather
+  # No API key required — uses the free Open-Meteo API
+  - name: weather
+    transport: stdio
+    command: python
+    args: ["-m", "renfield_mcp_weather"]
+    enabled: "${WEATHER_ENABLED:-false}"
+    refresh_interval: 300
+    example_intent: mcp.weather.get_weather
+    # Only show main weather tool in prompt (17 tools total available)
+    prompt_tools:
+      - get_weather
+    examples:
+      de:
+        - "Wie wird das Wetter morgen?"
+        - "Wettervorhersage für Berlin"
+      en:
+        - "What's the weather tomorrow?"
+        - "Weather forecast for Berlin"
+
+  # --- SearXNG MCP Server ---
+  # Replaces: plugins/search.yaml
+  # npm: @kevinwatt/mcp-server-searxng
+  # Requires: SEARXNG_URL env var
+  - name: search
+    transport: stdio
+    command: npx
+    args: ["-y", "@kevinwatt/mcp-server-searxng"]
+    enabled: "${SEARCH_ENABLED:-false}"
+    refresh_interval: 300
+    example_intent: mcp.search.web_search
+    # No prompt_tools filter — search has only 1 tool
+    env:
+      SEARXNG_INSTANCES: "${SEARXNG_INSTANCES:-http://localhost:8080}"
+    examples:
+      de:
+        - "Suche im Web nach Python Tutorials"
+        - "Was kostet ein Tesla Model 3 aktuell?"
+      en:
+        - "Search the web for Python tutorials"
+        - "What does a Tesla Model 3 cost right now?"
+
+  # --- NewsAPI MCP Server ---
+  # Replaces: plugins/news.yaml
+  # npm: mcp-newsapi
+  # Requires: NEWSAPI_KEY env var
+  - name: news
+    transport: stdio
+    command: npx
+    args: ["-y", "mcp-newsapi"]
+    enabled: "${NEWS_ENABLED:-false}"
+    refresh_interval: 300
+    example_intent: mcp.news.search_articles
+    env:
+      NEWSAPI_KEY: "${NEWSAPI_KEY:-}"
+    prompt_tools:
+      - search_articles
+      - get_top_headlines
+    examples:
+      de:
+        - "Was sind die aktuellen Nachrichten?"
+        - "Nachrichten über KI"
+      en:
+        - "What are the latest news?"
+        - "News about AI"
+
+  # --- Jellyfin MCP Server ---
+  # Custom Python MCP server with 13 specialized tools for Jellyfin.
+  # Replaces: jellyfin-suggestion-mcp npm package + plugins/jellyfin.yaml
+  # Requires: JELLYFIN_URL, JELLYFIN_API_KEY, JELLYFIN_USER_ID env vars
+  - name: jellyfin
+    transport: stdio
+    command: python
+    args: ["-m", "renfield_mcp_jellyfin"]
+    enabled: "${JELLYFIN_ENABLED:-false}"
+    refresh_interval: 300
+    example_intent: mcp.jellyfin.search_media
+    env:
+      JELLYFIN_URL: "${JELLYFIN_URL:-}"
+      JELLYFIN_API_KEY: "${JELLYFIN_API_KEY:-}"
+      JELLYFIN_USER_ID: "${JELLYFIN_USER_ID:-}"
+    prompt_tools:
+      - search_media
+      - list_albums
+      - list_artists
+      - list_movies
+      - list_series
+      - get_series_seasons
+      - get_season_episodes
+      - get_next_up
+      - library_stats
+    examples:
+      de:
+        - "Suche Musik von Queen"
+        - "Zeige meine Alben"
+        - "Welche Filme habe ich?"
+        - "Zeige meine Serien"
+        - "Spiel den Film Interstellar"
+        - "Naechste Folge Breaking Bad"
+      en:
+        - "Search music by Queen"
+        - "Show my albums"
+        - "What movies do I have?"
+        - "Show my series"
+        - "Play the movie Interstellar"
+        - "Next episode of Breaking Bad"
+
+  # --- TuneIn Radio MCP Server ---
+  # Custom Python MCP server for TuneIn radio station search and streaming.
+  # Uses free public TuneIn API (opml.radiotime.com), no API key required.
+  # Optional: TUNEIN_PARTNER_ID for higher rate limits.
+  - name: radio
+    transport: stdio
+    command: python
+    args: ["-m", "renfield_mcp_tunein"]
+    enabled: "${RADIO_ENABLED:-false}"
+    refresh_interval: 300
+    example_intent: mcp.radio.search_stations
+    env:
+      TUNEIN_PARTNER_ID: "${TUNEIN_PARTNER_ID:-}"
+    prompt_tools:
+      - search_stations
+      - browse_categories
+    examples:
+      de:
+        - "Suche nach BBC Radio"
+        - "Zeige Jazz-Radiosender"
+        - "Spiel Radio im Wohnzimmer"
+      en:
+        - "Search for BBC Radio"
+        - "Show jazz radio stations"
+        - "Play radio in the living room"
+
+  # --- DLNA Media Renderer MCP Server ---
+  # Custom Python MCP server for DLNA renderer queue playback.
+  # Controls DLNA renderers directly (gapless queue via SetNextAVTransportURI).
+  # Uses Jellyfin's built-in DLNA server for media serving.
+  # Runs as standalone host service (not in Docker) — SSDP multicast needs LAN access.
+  - name: dlna
+    transport: streamable_http
+    url: "${DLNA_MCP_URL:-http://host.docker.internal:9091/mcp}"
+    enabled: "${DLNA_MCP_ENABLED:-false}"
+    refresh_interval: 300
+    example_intent: mcp.dlna.play_tracks
+    prompt_tools:
+      - list_renderers
+      - play_tracks
+      - stop
+      - pause
+      - resume
+      - next_track
+      - previous_track
+      # MediaServer browsing (content libraries / NAS). Read-only discovery the
+      # LLM drives directly; playback goes through internal.play_from_server
+      # (room-resolved). set_volume/get_volume/get_status/set_mute/seek/
+      # set_play_mode are backend-internal via internal.media_control.
+      - list_servers
+      - browse_server
+      - search_server
+    examples:
+      de:
+        - "Spiel das Album im Arbeitszimmer"
+        - "Stoppe die Musik auf dem Samsung TV"
+        - "Welche Medienserver gibt es im Netzwerk?"
+        - "Durchsuche die Mediathek nach Pink Floyd"
+      en:
+        - "Play the album in the study"
+        - "Stop music on the Samsung TV"
+        - "What media servers are on the network?"
+        - "Search the library for Pink Floyd"
+
+  # --- Samsung Smart TV (Tizen) MCP Server ---
+  # Dedicated Python MCP server (renfield-mcp-samsung) for Samsung TV control:
+  # websocket remote (keys/apps/power-off), Wake-on-LAN power-on, and DLNA media.
+  # Companion to the dlna server — Samsung's vendor channels are NOT DLNA ops.
+  # Runs as a dedicated hostNetwork image (SSDP + WoL + websocket to the TV).
+  # AGENT-ONLY for now: chat-driven control. Room-view selection arrives with the
+  # generic output-provider architecture (docs/design/output-providers.md).
+  - name: samsung
+    transport: streamable_http
+    url: "${SAMSUNG_MCP_URL:-http://host.docker.internal:9092/mcp}"
+    enabled: "${SAMSUNG_MCP_ENABLED:-false}"
+    refresh_interval: 300
+    example_intent: mcp.samsung.tv_power
+    # Output-provider stanza (docs/design/output-providers.md): adapts the
+    # normalized contract onto samsung's real tools, entirely backend-side.
+    # Makes the TV room-selectable + room-playable + room-controllable when
+    # OUTPUT_PROVIDERS_ENABLED. status maps to tv_media(status): the DLNA media
+    # endpoint (:9197) is unreachable on an asleep TV, so the probe fails — the
+    # dispatcher reads that as "needs waking" → tv_power on → poll the media
+    # endpoint until it responds → play. (Better than tv_info: it verifies the
+    # MEDIA endpoint is ready, not merely that the panel powered on.)
+    output_provider:
+      capabilities: [video, audio, power, transport]
+      boot_timeout: 25
+      discover: { tool: tv_discover, list_at: tvs }
+      play: { tool: tv_media, args: { action: play_url, url: "{url}", title: "{title}" } }
+      status: { tool: tv_media, args: { action: status }, state_at: state }
+      control:
+        # NOTE: "on"/"off" MUST be quoted — bare on/off are YAML 1.1 booleans,
+        # which would make the control-map keys True/False instead of strings.
+        "on": { tool: tv_power, args: { action: "on" } }
+        "off": { tool: tv_power, args: { action: "off" } }
+        volume: { tool: tv_volume, args: { level: "{value}" } }
+        mute: { tool: tv_volume, args: { action: mute } }
+        unmute: { tool: tv_volume, args: { action: unmute } }
+        # Transport via tv_media (DLNA). next/previous/seek/play_mode are not
+        # samsung single-item DLNA ops → unmapped → graceful "not supported".
+        stop: { tool: tv_media, args: { action: stop } }
+        pause: { tool: tv_media, args: { action: pause } }
+        resume: { tool: tv_media, args: { action: play } }
+    prompt_tools:
+      - tv_discover
+      - tv_info
+      - tv_power
+      - tv_navigate
+      - tv_volume
+      - tv_channel
+      - tv_launch
+      - tv_apps
+      - tv_current_app
+      - tv_media
+    examples:
+      de:
+        - "Schalte den Samsung Fernseher ein"
+        - "Starte Netflix auf dem Fernseher"
+        - "Mach den Fernseher leiser"
+        - "Wechsle auf HDMI am Samsung TV"
+      en:
+        - "Turn on the Samsung TV"
+        - "Launch Netflix on the TV"
+        - "Turn the TV volume down"
+        - "Switch to HDMI on the Samsung TV"
+
+  # --- n8n MCP Server (Workflow Builder + Node Catalog) ---
+  # npm: n8n-mcp (czlonkowski/n8n-mcp)
+  # Provides: Workflow CRUD, node catalog (1,084+ nodes),
+  #           template search (2,709 templates), validation + auto-fix
+  # Requires: N8N_API_URL, N8N_API_KEY env vars
+  # Get API key from: n8n → Settings → API → Create API Key
+  - name: n8n
+    transport: stdio
+    command: npx
+    args: ["-y", "n8n-mcp"]
+    enabled: "${N8N_MCP_ENABLED:-false}"
+    env:
+      N8N_API_URL: "${N8N_API_URL:-}"
+      N8N_API_KEY: "${N8N_API_KEY:-}"
+      N8N_MCP_TELEMETRY_DISABLED: "true"
+      MCP_MODE: "stdio"
+      LOG_LEVEL: "error"
+    refresh_interval: 300
+    example_intent: mcp.n8n.n8n_list_workflows
+    prompt_tools:
+      # Workflow Management
+      - n8n_list_workflows
+      - n8n_get_workflow
+      - n8n_create_workflow
+      - n8n_update_full_workflow
+      - n8n_deploy_template
+      # Execution
+      - n8n_test_workflow
+      - n8n_executions
+      # Node Catalog
+      - search_nodes
+      - get_node
+      - search_templates
+      - get_template
+      # Validation
+      - n8n_validate_workflow
+      - n8n_autofix_workflow
+    examples:
+      de:
+        - "Erstell einen Workflow der jeden Montag das Wetter per Telegram schickt"
+        - "Liste meine n8n Workflows"
+        - "Welche n8n Nodes gibt es fuer Telegram?"
+      en:
+        - "Create a workflow that sends weather via Telegram every Monday"
+        - "List my n8n workflows"
+        - "What n8n nodes are available for Telegram?"
+
+  # --- Paperless-NGX MCP Server ---
+  # Custom Python MCP server with compact responses and ID resolution.
+  # Replaces @nloui/paperless-mcp (which returned full OCR content per doc).
+  # Requires: PAPERLESS_API_URL, PAPERLESS_API_TOKEN env vars
+  # Get API token from: Paperless-NGX → Profile → Auth Tokens
+  - name: paperless
+    transport: stdio
+    command: python
+    args: ["-m", "renfield_mcp_paperless"]
+    enabled: "${PAPERLESS_ENABLED:-false}"
+    refresh_interval: 300
+    example_intent: mcp.paperless.search_documents
+    env:
+      PAPERLESS_API_URL: "${PAPERLESS_API_URL:-}"
+      PAPERLESS_API_TOKEN: "${PAPERLESS_API_TOKEN:-}"
+    # Note: ``upload_document`` is intentionally NOT exposed to the agent
+    # prompt. The agent has no access to raw file bytes, so when it saw this
+    # tool it hallucinated placeholder base64 ("base64_encoded_content_of...")
+    # and Paperless rejected the garbage with HTTP 400. User-attached files go
+    # through ``internal.forward_attachment_to_paperless`` (platform tool) which
+    # reads the real bytes from chat_uploads storage. This MCP tool remains
+    # discoverable for direct code paths (chat_upload.forward_to_paperless HTTP
+    # endpoint) — prompt_tools only filters the agent-visible list.
+    prompt_tools:
+      - search_documents
+      - get_document
+      - update_document
+      # Taxonomy reads so the agent can answer "welche Dokumenttypen /
+      # Korrespondenten / Tags habe ich?" directly. The create_* + other
+      # list_* tools stay agent-hidden (the Paperless-Audit subsystem drives
+      # those programmatically) but remain executable.
+      - list_correspondents
+      - list_document_types
+      - list_tags
+    examples:
+      de:
+        - "Suche nach Rechnungen in Paperless"
+        - "Finde Dokumente von Telekom"
+        - "Sende dieses Dokument an Paperless"
+      en:
+        - "Search for invoices in Paperless"
+        - "Find documents from Telekom"
+        - "Send this document to Paperless"
+
+  # --- Filesystem watch-folder MCP Server ---
+  # Dedicated Python MCP server (renfield-mcp-filesystem) that watches local/SMB
+  # folders and PUSHES settled new files into the backend over REST
+  # (POST /api/folder-ingest/document) — no backend mounts, event-driven, no
+  # polling. This streamable_http connection is for the INTERACTIVE path only
+  # (browse + on-demand ingest); the auto-push path does not use this client.
+  # Runs as a dedicated deployment (like dlna/samsung), not in the backend image.
+  # GitHub: https://github.com/ebongard/renfield-mcp-filesystem
+  # See docs/FOLDER_INGEST.md.
+  - name: files
+    transport: streamable_http
+    url: "${FILES_MCP_URL:-http://renfield-mcp-filesystem:8080/mcp}"
+    enabled: "${FILES_MCP_ENABLED:-false}"
+    refresh_interval: 300
+    example_intent: mcp.files.list_watch_folders
+    # read_file + move_file are intentionally NOT in the agent prompt: read_file
+    # returns base64 the LLM can't usefully handle (it is used UNDER THE HOOD by
+    # the platform tool internal.ingest_file, which pulls real bytes with
+    # truncate=False), and move_file is a destructive op the watcher drives. Both
+    # remain executable for those internal paths — prompt_tools only filters the
+    # agent-visible list (mirrors the paperless upload_document exclusion).
+    prompt_tools:
+      - list_watch_folders
+      - list_files
+      - get_file_info
+    examples:
+      de:
+        - "Welche Ordner werden ueberwacht?"
+        - "Liste die Dateien im Eingang-Ordner"
+        - "Lies das PDF aus dem Dokumente-Ordner ein"
+      en:
+        - "Which folders are being watched?"
+        - "List the files in the inbox folder"
+        - "Ingest the PDF from the documents folder"
+
+  # --- Email MCP Server ---
+  # Custom Python MCP server for multi-account email (IMAP/SMTP).
+  # Requires: MAIL_ACCOUNTS_CONFIG env var pointing to YAML config file
+  # See: https://github.com/ebongard/renfield-mcp-mail
+  - name: email
+    transport: stdio
+    command: python
+    args: ["-m", "renfield_mcp_mail"]
+    enabled: "${EMAIL_MCP_ENABLED:-false}"
+    refresh_interval: 300
+    example_intent: mcp.email.search_emails
+    env:
+      MAIL_ACCOUNTS_CONFIG: "${MAIL_ACCOUNTS_CONFIG:-/config/mail_accounts.yaml}"
+      MAIL_PRIMARY_PASSWORD: "${MAIL_PRIMARY_PASSWORD:-}"
+    prompt_tools:
+      - list_accounts
+      - search_emails
+      - read_email
+      - send_email
+    examples:
+      de:
+        - "Zeige mir ungelesene Emails"
+        - "Suche Emails von Amazon"
+        - "Sende eine Email an max@example.com"
+      en:
+        - "Show unread emails"
+        - "Search emails from Amazon"
+        - "Send an email to max@example.com"
+
+  # --- Unified Calendar MCP Server ---
+  # Custom Python MCP server supporting Exchange EWS, Google Calendar, and CalDAV.
+  # Multi-account via YAML config (config/calendar_accounts.yaml).
+  # GitHub: https://github.com/ebongard/renfield-mcp-calendar
+  - name: calendar
+    transport: stdio
+    command: python
+    args: ["-m", "renfield_mcp_calendar"]
+    enabled: "${CALENDAR_ENABLED:-false}"
+    refresh_interval: 300
+    env:
+      CALENDAR_CONFIG: "${CALENDAR_CONFIG:-/config/calendar_accounts.yaml}"
+      CALENDAR_WORK_USERNAME: "${CALENDAR_WORK_USERNAME:-}"
+      CALENDAR_WORK_PASSWORD: "${CALENDAR_WORK_PASSWORD:-}"
+      CALENDAR_VEREIN_USERNAME: "${CALENDAR_VEREIN_USERNAME:-}"
+      CALENDAR_VEREIN_PASSWORD: "${CALENDAR_VEREIN_PASSWORD:-}"
+    example_intent: mcp.calendar.list_events
+    prompt_tools:
+      - list_calendars
+      - list_events
+      - create_event
+    permissions:
+      - mcp.calendar.read
+      - mcp.calendar.manage
+    tool_permissions:
+      list_calendars: mcp.calendar.read
+      list_events: mcp.calendar.read
+      get_event: mcp.calendar.read
+      get_pending_notifications: mcp.calendar.read
+      create_event: mcp.calendar.manage
+      update_event: mcp.calendar.manage
+      delete_event: mcp.calendar.manage
+    notifications:
+      enabled: "${NOTIFICATION_POLLER_ENABLED:-false}"
+      poll_interval: 900           # 15 minutes
+      tool: get_pending_notifications
+      lookahead_minutes: 45
+    examples:
+      de:
+        - "Was steht heute in meinem Kalender?"
+        - "Was steht im Firmenkalender diese Woche?"
+        - "Erstelle einen Familientermin morgen um 14 Uhr: Zahnarzt"
+        - "Wann ist das nächste Vereinstreffen?"
+        - "Bin ich morgen Nachmittag frei?"
+      en:
+        - "What's on my calendar today?"
+        - "What's in the work calendar this week?"
+        - "Create a family appointment tomorrow at 2 PM: Dentist"
+
+  # --- Parcel Tracking MCP Server (multi-carrier, direct carrier APIs) ---
+  # Custom Python stdio MCP server (renfield-mcp-tracking) — talks DIRECTLY to
+  # the carriers, no third-party aggregator (no Shippo/AfterShip/EasyPost):
+  #   DHL / Deutsche Post — Shipment Tracking Unified API (free, production key)
+  #   UPS / FedEx         — official OAuth client-credentials Track APIs
+  #   DPD / Hermes / GLS  — no free public API → returns a deep-link into the
+  #                         carrier's OWN web tracker (same normalized shape;
+  #                         swap in a real adapter later, no other code changes)
+  # Each adapter self-disables if its credentials are missing — list_carriers
+  # reports the configured state. The keys are READ-ONLY tracking keys, so they
+  # are safe in the backend image (unlike the email-ingest/filesystem servers,
+  # which run as dedicated images only to keep WRITE credentials out of backend).
+  # GitHub: https://github.com/ebongard/renfield-mcp-tracking
+  - name: tracking
+    transport: stdio
+    command: python
+    args: ["-m", "renfield_mcp_tracking"]
+    enabled: "${TRACKING_ENABLED:-false}"
+    refresh_interval: 300
+    example_intent: mcp.tracking.track_parcel
+    env:
+      DHL_API_KEY: "${DHL_API_KEY:-}"
+      UPS_CLIENT_ID: "${UPS_CLIENT_ID:-}"
+      UPS_CLIENT_SECRET: "${UPS_CLIENT_SECRET:-}"
+      FEDEX_CLIENT_ID: "${FEDEX_CLIENT_ID:-}"
+      FEDEX_CLIENT_SECRET: "${FEDEX_CLIENT_SECRET:-}"
+      # Fallback carrier when the number format can't be auto-detected
+      # (ambiguous numeric numbers — UPS '1Z'/DHL 'JJD' detect confidently).
+      TRACKING_DEFAULT_CARRIER: "${TRACKING_DEFAULT_CARRIER:-dhl}"
+    # detect_carrier stays out of the prompt — it's a helper the agent rarely
+    # needs directly (track_parcel auto-detects). It remains executable.
+    prompt_tools:
+      - track_parcel
+      - list_carriers
+    examples:
+      de:
+        - "Wo ist mein Paket mit der Nummer JJD000390007054021440?"
+        - "Verfolge meine DHL-Sendung"
+        - "Tracking-Status von 1Z999AA10123456784"
+        - "Wann kommt mein UPS-Paket an?"
+      en:
+        - "Where is my parcel JJD000390007054021440?"
+        - "Track my DHL shipment"
+        - "Tracking status of 1Z999AA10123456784"
+        - "When will my UPS package arrive?"
+
+  # --- Home Assistant MCP Server ---
+  # Uses HA's built-in MCP server at /api/mcp
+  # Requires: MCP Server integration enabled in HA
+  - name: homeassistant
+    transport: streamable_http
+    url: "${HOME_ASSISTANT_URL}/api/mcp"
+    auth_token_env: HOME_ASSISTANT_TOKEN
+    enabled: "${HA_MCP_ENABLED:-false}"
+    refresh_interval: 600
+    example_intent: mcp.homeassistant.GetLiveContext
+    prompt_tools:
+      - HassTurnOn
+      - HassTurnOff
+      - HassLightSet
+      - GetLiveContext
+      - HassSetPosition
+      - HassMediaSearchAndPlay
+    examples:
+      de:
+        - "Schalte das Licht im Wohnzimmer ein"
+        - "Wie warm ist es im Büro?"
+      en:
+        - "Turn on the living room light"
+        - "How warm is it in the office?"

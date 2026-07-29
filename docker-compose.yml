@@ -1,0 +1,325 @@
+services:
+  # PostgreSQL Datenbank mit pgvector für RAG
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: renfield-postgres
+    environment:
+      POSTGRES_DB: renfield
+      POSTGRES_USER: renfield
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - renfield-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U renfield -d renfield"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # Redis für Message Queue und Caching
+  redis:
+    image: redis:7-alpine
+    container_name: renfield-redis
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    networks:
+      - renfield-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  # Ollama - Lokales LLM (optional - kann durch externe Instanz ersetzt werden)
+  ollama:
+    image: ollama/ollama:0.15.1
+    container_name: renfield-ollama
+    volumes:
+      - ollama_data:/root/.ollama
+    networks:
+      - renfield-network
+    restart: unless-stopped
+    profiles:
+      - ollama  # Aktiviere mit: docker compose --profile ollama up
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+#    deploy:
+#      resources:
+#        reservations:
+#          devices:
+#            - driver: nvidia
+#              count: all
+#              capabilities: [gpu]
+    # Falls keine GPU: deploy-Sektion entfernen
+    # Falls externe Ollama-Instanz: Setze OLLAMA_URL in .env auf externe URL
+
+  # Backend API (CPU version)
+  backend:
+    build:
+      context: ./src/backend
+      dockerfile: Dockerfile
+    container_name: renfield-backend
+    env_file:
+      - .env
+    environment:
+      # Override specific variables that need container-specific values
+      DATABASE_URL: postgresql://renfield:${POSTGRES_PASSWORD:-changeme}@postgres:5432/renfield
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      OLLAMA_URL: ${OLLAMA_URL:-http://ollama:11434}
+      # Disable telemetry for MCP stdio servers (prevents banner on stdout)
+      DO_NOT_TRACK: "1"
+    secrets:
+      - postgres_password
+      - home_assistant_token
+      - secret_key
+      - default_admin_password
+      - openweather_api_key
+      - newsapi_key
+      - jellyfin_api_key
+      - jellyfin_token
+      - jellyfin_base_url
+      - n8n_api_key
+      - paperless_api_token
+      - mail_primary_password
+    volumes:
+      - ./src/backend:/app
+      - ./src/satellite:/app/satellite  # For OTA update package building
+      - ./tests:/tests
+      - ./pytest.ini:/pytest.ini
+      - ./config/mcp_servers.yaml:/app/config/mcp_servers.yaml:ro  # MCP server configuration
+      - ./config/agent_roles.yaml:/app/config/agent_roles.yaml:ro  # Agent role definitions
+      - ./config/kg_scopes.yaml:/app/config/kg_scopes.yaml:ro      # Knowledge Graph scope definitions
+      - ./config/mail_accounts.yaml:/config/mail_accounts.yaml:ro  # Email MCP account config
+      - ./config/calendar_accounts.yaml:/config/calendar_accounts.yaml:ro  # Calendar MCP account config
+      - ./data/wakeword-models:/app/wakeword-models:ro  # TFLite models for satellite download
+      - whisper_models:/root/.cache/whisper
+      - piper_models:/root/.local/share/piper
+      - huggingface_cache:/root/.cache/huggingface
+      - rag_uploads:/app/data/uploads
+      - calendar_tokens:/data/calendar  # Google Calendar token persistence
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - renfield-network
+    ports:
+      - "127.0.0.1:8000:8000"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  # Backend API with GPU support (for Whisper acceleration)
+  # Use with: docker compose --profile gpu up
+  backend-gpu:
+    build:
+      context: ./src/backend
+      dockerfile: Dockerfile.gpu
+    container_name: renfield-backend
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://renfield:${POSTGRES_PASSWORD:-changeme}@postgres:5432/renfield
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      OLLAMA_URL: ${OLLAMA_URL:-http://ollama:11434}
+      NVIDIA_VISIBLE_DEVICES: all
+      # Disable telemetry for MCP stdio servers (prevents banner on stdout)
+      DO_NOT_TRACK: "1"
+    secrets:
+      - postgres_password
+      - home_assistant_token
+      - secret_key
+      - default_admin_password
+      - openweather_api_key
+      - newsapi_key
+      - jellyfin_api_key
+      - jellyfin_token
+      - jellyfin_base_url
+      - n8n_api_key
+      - paperless_api_token
+      - mail_primary_password
+    volumes:
+      - ./src/backend:/app
+      - ./src/satellite:/app/satellite  # For OTA update package building
+      - ./tests:/tests
+      - ./pytest.ini:/pytest.ini
+      - ./config/mcp_servers.yaml:/app/config/mcp_servers.yaml:ro  # MCP server configuration
+      - ./config/agent_roles.yaml:/app/config/agent_roles.yaml:ro  # Agent role definitions
+      - ./config/kg_scopes.yaml:/app/config/kg_scopes.yaml:ro      # Knowledge Graph scope definitions
+      - ./config/mail_accounts.yaml:/config/mail_accounts.yaml:ro  # Email MCP account config
+      - ./config/calendar_accounts.yaml:/config/calendar_accounts.yaml:ro  # Calendar MCP account config
+      - ./data/wakeword-models:/app/wakeword-models:ro  # TFLite models for satellite download
+      - whisper_models:/root/.cache/whisper
+      - piper_models:/root/.local/share/piper
+      - huggingface_cache:/root/.cache/huggingface
+      - rag_uploads:/app/data/uploads
+      - calendar_tokens:/data/calendar  # Google Calendar token persistence
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - renfield-network
+    ports:
+      - "127.0.0.1:8000:8000"
+    restart: unless-stopped
+    profiles:
+      - gpu
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  # Frontend Web-App
+  frontend:
+    build:
+      context: ./src/frontend
+      dockerfile: Dockerfile
+      target: development
+    container_name: renfield-frontend
+    environment:
+      VITE_API_URL: http://localhost:8000
+      VITE_WS_URL: ws://localhost:8000/ws
+    volumes:
+      - ./src/frontend:/app
+      - /app/node_modules
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - renfield-network
+    ports:
+      - "3000:3000"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:3000',(r)=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  # Nginx Reverse Proxy (optional, für Produktiv-Setup)
+  nginx:
+    image: nginx:1.28-alpine
+    container_name: renfield-nginx
+    volumes:
+      - ./config/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+    networks:
+      - renfield-network
+    ports:
+      - "80:80"
+      - "443:443"
+    restart: unless-stopped
+    profiles:
+      - production
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /var/run/nginx.pid && kill -0 $(cat /var/run/nginx.pid)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # Evolution API (WhatsApp via self-hosted API)
+  # Aktiviere mit: docker compose --profile whatsapp up -d evolution-api
+  evolution-api:
+    image: atendai/evolution-api:v2.1.1
+    container_name: renfield-evolution-api
+    environment:
+      SERVER_TYPE: http
+      SERVER_PORT: 8080
+      SERVER_URL: http://evolution-api:8080
+      AUTHENTICATION_API_KEY: ${EVOLUTION_API_KEY:-changeme}
+      DATABASE_PROVIDER: postgresql
+      DATABASE_CONNECTION_URI: postgresql://renfield:${POSTGRES_PASSWORD:-changeme}@postgres:5432/evolution
+      CACHE_REDIS_ENABLED: "true"
+      CACHE_REDIS_URI: redis://redis:6379/3
+      CACHE_REDIS_PREFIX_KEY: evolution
+      CACHE_LOCAL_ENABLED: "false"
+      LOG_LEVEL: WARN
+    volumes:
+      - evolution_instances:/evolution/instances
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - renfield-network
+    ports:
+      - "127.0.0.1:8080:8080"
+    restart: unless-stopped
+    profiles:
+      - whatsapp
+
+networks:
+  renfield-network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  ollama_data:
+  whisper_models:
+  piper_models:
+  huggingface_cache:
+  rag_uploads:        # RAG document uploads
+  calendar_tokens:    # Google Calendar OAuth2 token persistence
+  evolution_instances: # WhatsApp session data (Evolution API)
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password
+  home_assistant_token:
+    file: ./secrets/home_assistant_token
+  secret_key:
+    file: ./secrets/secret_key
+  default_admin_password:
+    file: ./secrets/default_admin_password
+  openweather_api_key:
+    file: ./secrets/openweather_api_key
+  newsapi_key:
+    file: ./secrets/newsapi_key
+  jellyfin_api_key:
+    file: ./secrets/jellyfin_api_key
+  jellyfin_token:
+    file: ./secrets/jellyfin_token
+  jellyfin_base_url:
+    file: ./secrets/jellyfin_base_url
+  n8n_api_key:
+    file: ./secrets/n8n_api_key
+  paperless_api_token:
+    file: ./secrets/paperless_api_token
+  mail_primary_password:
+    file: ./secrets/mail_primary_password

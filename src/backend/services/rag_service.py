@@ -1,0 +1,1259 @@
+"""
+RAG Service - Retrieval Augmented Generation
+
+Handles document ingestion, embedding generation, similarity search,
+and context preparation for LLM queries.
+"""
+import asyncio
+import os
+from collections import defaultdict
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
+
+from loguru import logger
+from sqlalchemy import delete, func, select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+# Keep strong references to fire-and-forget background tasks so they are not
+# garbage-collected before they finish (asyncio only holds weak refs).
+_background_tasks: set[asyncio.Task] = set()
+
+# Languages with dedicated extraction-prompt variants (Schicht A + KG hooks).
+# A detected language outside this set falls back to settings.default_language
+# so a hook never selects a prompt it doesn't have.
+_SUPPORTED_EXTRACTION_LANGS = frozenset({"de", "en"})
+
+
+def detect_document_language(field_text: str, default: str) -> str:
+    """Best-effort detect the language of an ingested document's text.
+
+    Renfield stores no per-document language, so the ``post_document_ingest``
+    consumers (Schicht A field extraction, KG extraction) otherwise always run
+    under ``settings.default_language`` — extracting a non-default-language doc
+    under the wrong prompt. Detect from the field text and clamp to the
+    languages that actually have prompt variants; fall back to ``default`` on
+    short text or any detector error (langdetect is best-effort, never fatal).
+    """
+    text = (field_text or "").strip()
+    if len(text) < 50:  # too little signal — detection would be noise
+        return default
+    try:
+        from langdetect import DetectorFactory, detect
+        from langdetect.lang_detect_exception import LangDetectException
+
+        DetectorFactory.seed = 0  # deterministic output (langdetect is RNG-seeded)
+        try:
+            code = detect(text[:2000])
+        except LangDetectException:
+            return default
+    except Exception:  # import failure / unexpected — never break ingestion
+        return default
+    return code if code in _SUPPORTED_EXTRACTION_LANGS else default
+from sqlalchemy.orm import selectinload
+
+from models.database import (
+    DOC_STATUS_COMPLETED,
+    DOC_STATUS_FAILED,
+    DOC_STATUS_PENDING,
+    DOC_STATUS_PROCESSING,
+    EMBEDDING_DIMENSION,
+    Document,
+    DocumentChunk,
+    DocumentFact,
+    KnowledgeBase,
+)
+from services.document_processing_history import (
+    DocumentProcessingHistoryService,
+    ProcessingTrigger,
+)
+from services.document_processor import DocumentProcessor
+from utils.config import settings
+from utils.llm_client import get_embed_client
+
+if TYPE_CHECKING:  # pragma: no cover - imports only needed for type hints
+    from services.progress import DocumentProgress
+
+
+class _ProcessorFailed(Exception):
+    """Internal sentinel for the Docling soft-failure path. Re-raised inside
+    ``process_existing_document``'s ``history.track()`` block so the history
+    row closes as ``failed``, then swallowed at the outer return to preserve
+    the legacy contract (handled processor failure → return None)."""
+
+
+class DuplicateDocumentError(Exception):
+    """A document with the same ``(file_hash, knowledge_base_id)`` already
+    exists — surfaced as a ``uq_documents_file_hash_kb`` IntegrityError from a
+    concurrent insert. Carries the winning row (may be ``None`` if it could
+    not be re-fetched). Raised by :meth:`RAGService.create_document_record_safe`
+    so every caller (the upload route and the folder-ingest bridge) handles the
+    race in exactly one place (D3)."""
+
+    def __init__(self, winner: "Document | None"):
+        self.winner = winner
+        super().__init__("duplicate document")
+
+
+class RAGService:
+    """
+    RAG Service für Dokument-basierte Anfragen.
+
+    Bietet:
+    - Dokument-Ingestion (Upload, Parsing, Chunking, Embedding)
+    - Similarity Search (Vektor-basierte Suche)
+    - Kontext-Generierung für LLM-Anfragen
+    - Dokument- und Knowledge-Base-Management
+    """
+
+    def __init__(self, db: AsyncSession):
+        """
+        Initialisiert den RAG Service.
+
+        Args:
+            db: AsyncSession für Datenbankoperationen
+        """
+        self.db = db
+        self.processor = DocumentProcessor()
+        self.history = DocumentProcessingHistoryService(db)
+        self._ollama_client = None
+        # Cached admin fallback id for atoms registration when the parent KB
+        # has no explicit owner (legacy rows / pre-auth KBs). Resolved lazily.
+        self._fallback_owner_id: int | None = None
+
+    async def _resolve_owner_user_id(self, user_id: int | None) -> int | None:
+        """Resolve a non-null atoms owner, or None when no users exist.
+
+        Matches pc20260420_circles_v1_schema.py back-fill logic: prefer the
+        explicit owner, else fall back to the first user (admin). Returns
+        None only in empty-users fresh-DB dev setups so callers can skip
+        atom registration (e.g. pre-bootstrap unit tests).
+        """
+        if user_id is not None:
+            return user_id
+        if self._fallback_owner_id is not None:
+            return self._fallback_owner_id
+        from models.database import User
+        result = await self.db.execute(
+            select(User.id).order_by(User.id.asc()).limit(1)
+        )
+        fallback = result.scalar()
+        if fallback is None:
+            return None
+        self._fallback_owner_id = int(fallback)
+        return self._fallback_owner_id
+
+    def _atom_service(self):
+        """Lazy AtomService bound to the same DB session."""
+        from services.atom_service import AtomService
+        return AtomService(self.db)
+
+    async def _get_ollama_client(self):
+        """Lazy initialization des Ollama Clients"""
+        if self._ollama_client is None:
+            self._ollama_client = get_embed_client()
+        return self._ollama_client
+
+    # ==========================================================================
+    # Embedding Generation
+    # ==========================================================================
+
+    async def get_embedding(self, text: str) -> list[float]:
+        """
+        Generiert Embedding für Text mit Ollama.
+
+        Args:
+            text: Text für Embedding
+
+        Returns:
+            Liste von Floats (Dimensionen je nach Embedding-Modell)
+
+        Raises:
+            asyncio.TimeoutError: wenn Ollama nicht innerhalb rag_embedding_timeout antwortet
+            Exception: bei Verbindungsproblemen zu Ollama
+        """
+        try:
+            client = await self._get_ollama_client()
+            response = await asyncio.wait_for(
+                client.embeddings(
+                    model=settings.ollama_embed_model,
+                    prompt=text
+                ),
+                timeout=settings.rag_embedding_timeout,
+            )
+            # ollama>=0.4.0 uses Pydantic models with .embedding attribute
+            return response.embedding
+        except asyncio.TimeoutError:
+            logger.error(f"Embedding-Timeout nach {settings.rag_embedding_timeout}s")
+            raise
+        except Exception as e:
+            logger.error(f"Fehler beim Generieren des Embeddings: {e}")
+            raise
+
+    # ==========================================================================
+    # Contextual Retrieval (LLM-generated context prefix per chunk)
+    # ==========================================================================
+
+    async def _generate_context_prefix(self, chunk_text: str, doc_summary: str) -> str | None:
+        """Generate a 1-2 sentence context prefix for a chunk using LLM.
+
+        The prefix describes what the chunk is about and where it comes from,
+        so the embedding captures document-level context (Anthropic's Contextual
+        Retrieval approach, ~49% fewer retrieval failures).
+        """
+        if not settings.rag_contextual_retrieval:
+            return None
+
+        prompt = (
+            "Beschreibe in 1-2 kurzen Sätzen, worum es in diesem Textabschnitt geht "
+            "und aus welchem Dokument er stammt. Nur die Beschreibung, keine Einleitung.\n\n"
+            f"Dokument: {doc_summary[:500]}\n\n"
+            f"Textabschnitt:\n{chunk_text[:800]}\n\n"
+            "Kontext:"
+        )
+        try:
+            # Previously imported from ``services.llm_client`` which
+            # never existed, and called ``get_chat_client()`` which
+            # was never implemented — both errors were swallowed by
+            # the broad except below, silently disabling contextual
+            # retrieval for every chunk indexed since the feature
+            # landed. Caught during post-cutover log inspection.
+            # ``get_default_client()`` returns the general LLM client
+            # (with fallback wiring) and exposes ``generate`` via the
+            # ollama.AsyncClient passthrough.
+            from utils.llm_client import get_default_client
+            client = get_default_client()
+            model = settings.rag_contextual_model or settings.ollama_chat_model
+            response = await asyncio.wait_for(
+                client.generate(model=model, prompt=prompt, options={"temperature": 0.1, "num_predict": 80}),
+                timeout=settings.rag_embedding_timeout,
+            )
+            prefix = response.response.strip()
+            return prefix if prefix else None
+        except Exception as e:
+            logger.warning(f"Context-Prefix-Generierung fehlgeschlagen: {e}")
+            return None
+
+    async def _contextualize_chunks(self, chunks: list[dict], doc_summary: str) -> list[dict]:
+        """Add contextual prefixes to chunks for better embedding quality."""
+        if not settings.rag_contextual_retrieval:
+            return chunks
+
+        sem = asyncio.Semaphore(3)  # Limit concurrent LLM calls
+
+        async def _add_prefix(chunk_data):
+            text = chunk_data.get("text", "")
+            if not text or not text.strip():
+                return chunk_data
+            async with sem:
+                prefix = await self._generate_context_prefix(text, doc_summary)
+            if prefix:
+                chunk_data.setdefault("metadata", {})["context_prefix"] = prefix
+                chunk_data["text_for_embedding"] = f"{prefix}\n---\n{text}"
+            else:
+                chunk_data["text_for_embedding"] = text
+            return chunk_data
+
+        return await asyncio.gather(*[_add_prefix(cd) for cd in chunks])
+
+    # ==========================================================================
+    # Document Ingestion
+    # ==========================================================================
+
+    async def create_document_record(
+        self,
+        file_path: str,
+        knowledge_base_id: int | None = None,
+        filename: str | None = None,
+        file_hash: str | None = None,
+        owner_user_id_override: int | None = None,
+        circle_tier_override: int | None = None,
+        source: str | None = None,
+    ) -> Document:
+        """Insert a ``Document`` row with status=pending and return it.
+
+        Used by the upload route to commit the row inside the HTTP request
+        so the client immediately has an id to poll. The actual Docling +
+        embedding work runs asynchronously in the document-worker via
+        ``process_existing_document`` (#388). The ``ingest_document``
+        wrapper still exists for callers that need synchronous ingestion
+        (currently chat upload, reindex) — those run Docling in-process.
+
+        Circles v2 (atoms-per-document): the atoms registry row is created
+        here, at the same time as the Document, so every document that
+        exists in the DB is access-controlled from the first commit. Chunks
+        created later inherit ``circle_tier`` from the document.
+
+        ``owner_user_id_override`` / ``circle_tier_override`` (D4): when set,
+        they replace the KB-derived owner / default tier for the atoms row +
+        the document's ``circle_tier``. The folder-ingest bridge passes the
+        configured ``folder_ingest_target_user`` + ``folder_ingest_default_tier``
+        so auto-filed documents are owned by the configured user at the
+        configured tier regardless of the target KB. None preserves the legacy
+        KB-derived behaviour (the upload route passes neither).
+        """
+        actual_filename = filename or os.path.basename(file_path)
+
+        # Resolve KB owner + default tier for the atoms registration.
+        kb_owner_id: int | None = None
+        kb_default_tier = 0
+        if knowledge_base_id is not None:
+            kb_info = (await self.db.execute(
+                select(KnowledgeBase.owner_id, KnowledgeBase.default_circle_tier)
+                .where(KnowledgeBase.id == knowledge_base_id)
+            )).first()
+            if kb_info is not None:
+                kb_owner_id = kb_info.owner_id
+                kb_default_tier = int(kb_info.default_circle_tier or 0)
+
+        # D4 overrides win over the KB-derived values when provided.
+        if circle_tier_override is not None:
+            kb_default_tier = int(circle_tier_override)
+        if owner_user_id_override is not None:
+            atom_owner: int | None = owner_user_id_override
+        else:
+            atom_owner = await self._resolve_owner_user_id(kb_owner_id)
+
+        # Pre-create the atoms row so the Document.atom_id FK has a valid
+        # target when the document INSERT fires. Skipped only in empty-users
+        # dev setups (pre-bootstrap), which leaves doc.atom_id NULL on
+        # SQLite test DBs — prod always has the bootstrap admin.
+        atom_id: str | None = None
+        atom_svc = self._atom_service()
+        if atom_owner is not None:
+            atom_id = await atom_svc.create_with_source(
+                atom_type="kb_document",
+                owner_user_id=atom_owner,
+                tier=kb_default_tier,
+            )
+
+        doc = Document(
+            file_path=file_path,
+            filename=actual_filename,
+            knowledge_base_id=knowledge_base_id,
+            file_hash=file_hash,
+            status=DOC_STATUS_PENDING,
+            atom_id=atom_id,
+            circle_tier=kb_default_tier,
+            source=source,
+        )
+        self.db.add(doc)
+        await self.db.commit()
+        await self.db.refresh(doc)
+        if atom_id is not None:
+            await atom_svc.finalize_source_id(atom_id, doc.id)
+            await self.db.commit()
+        logger.info(
+            f"Dokument erstellt: ID={doc.id}, Datei={actual_filename}, "
+            f"status=pending, atom_id={atom_id}, tier={kb_default_tier}"
+        )
+        return doc
+
+    async def create_document_record_safe(
+        self,
+        *,
+        file_path: str,
+        knowledge_base_id: int | None = None,
+        filename: str | None = None,
+        file_hash: str | None = None,
+        owner_user_id_override: int | None = None,
+        circle_tier_override: int | None = None,
+        source: str | None = None,
+    ) -> Document:
+        """:meth:`create_document_record` plus concurrent-hash-race handling.
+
+        Shared by the upload route and the folder-ingest bridge so the
+        ``uq_documents_file_hash_kb`` race lives in exactly one place (D3).
+        On a concurrent insert of the same ``(file_hash, knowledge_base_id)``
+        pair, rolls back and raises :class:`DuplicateDocumentError` carrying the
+        winning row. Any other ``IntegrityError`` (FK / NOT NULL) is rolled back
+        and re-raised so the caller can surface a genuine 500 rather than
+        papering over it with a misleading duplicate.
+
+        ``owner_user_id_override`` / ``circle_tier_override`` are forwarded to
+        :meth:`create_document_record` (D4 owner/tier for folder-ingest).
+        """
+        try:
+            return await self.create_document_record(
+                file_path=file_path,
+                knowledge_base_id=knowledge_base_id,
+                filename=filename,
+                file_hash=file_hash,
+                owner_user_id_override=owner_user_id_override,
+                circle_tier_override=circle_tier_override,
+                source=source,
+            )
+        except IntegrityError as ie:
+            orig_err = str(ie.orig) if ie.orig else str(ie)
+            await self.db.rollback()
+            if "uq_documents_file_hash_kb" not in orig_err:
+                logger.error(f"Unexpected IntegrityError on Document insert: {orig_err}")
+                raise
+            winner = (
+                await self.db.execute(
+                    select(Document).where(
+                        Document.file_hash == file_hash,
+                        Document.knowledge_base_id == knowledge_base_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            logger.warning(
+                f"Concurrent duplicate insert for hash "
+                f"{(file_hash or '')[:16]}... (kb={knowledge_base_id}); "
+                f"winner id={winner.id if winner else 'unknown'}"
+            )
+            raise DuplicateDocumentError(winner) from ie
+
+    async def process_existing_document(
+        self,
+        document_id: int,
+        force_ocr: bool = False,
+        user_id: int | None = None,
+        progress: "DocumentProgress | None" = None,
+        trigger: ProcessingTrigger = ProcessingTrigger.INITIAL_INGEST,
+    ) -> None:
+        """Run the ingestion pipeline on an already-persisted Document.
+
+        Transitions the row through pending → processing → completed/failed
+        and publishes optional live progress (stage + page counters) to
+        Redis via ``DocumentProgress`` for the frontend poll. Returns ``None``
+        on both success and a handled Docling failure (row is updated in
+        either case); re-raises for unexpected Python exceptions after
+        marking the row failed, so the caller can log and the task queue
+        can leave the entry un-ACKed for reclaim.
+
+        Every call writes a ``document_processing_history`` row via
+        ``self.history.track()``. ``trigger`` distinguishes initial ingest
+        from user reindex from script purge — the operator script reads
+        this column to scope its scan.
+        """
+        doc = await self.db.get(Document, document_id)
+        if doc is None:
+            raise ValueError(f"Document {document_id} not found")
+
+        doc.status = DOC_STATUS_PROCESSING
+        await self.db.commit()
+
+        try:
+            async with self.history.track(document_id, force_ocr, trigger) as hrow:
+                try:
+                    # Stage 1: parsing — Docling reads the file, OCRs if needed,
+                    # produces chunks and metadata.
+                    if progress is not None:
+                        await progress.set_stage("parsing")
+                    result = await self.processor.process_document(
+                        doc.file_path, force_ocr=force_ocr
+                    )
+
+                    if result["status"] == "failed":
+                        doc.status = DOC_STATUS_FAILED
+                        doc.error_message = result.get("error", "Unbekannter Fehler")
+                        await self.db.commit()
+                        logger.error(
+                            f"Dokumentverarbeitung fehlgeschlagen: {doc.error_message}"
+                        )
+                        # Docling soft-failure: trip the context manager into
+                        # close_failure so the history row is marked failed too,
+                        # then unwind to the outer return-None path that preserves
+                        # the legacy "soft fail returns None" contract.
+                        raise _ProcessorFailed(
+                            doc.error_message or "Unbekannter Fehler"
+                        )
+
+                    # Metadata from the parsed doc.
+                    metadata = result["metadata"]
+                    doc.title = metadata.get("title")
+                    doc.author = metadata.get("author")
+                    doc.file_type = metadata.get("file_type")
+                    doc.file_size = metadata.get("file_size")
+                    doc.page_count = metadata.get("page_count")
+
+                    # Stage 2: chunking + contextual-retrieval prefix generation.
+                    if progress is not None:
+                        await progress.set_stage("chunking")
+                    chunks = result["chunks"]
+                    field_text = result.get("field_text", "")
+                    doc_summary = f"{doc.title or doc.filename}"
+                    if chunks:
+                        doc_summary += (
+                            f" — {chunks[0]['text'][:300]}"
+                            if chunks[0].get("text")
+                            else ""
+                        )
+                    chunks = await self._contextualize_chunks(chunks, doc_summary)
+
+                    # Stage 3: embedding generation + DB inserts.
+                    if progress is not None:
+                        await progress.set_stage("embedding")
+                    sem = asyncio.Semaphore(5)
+                    if settings.rag_parent_child_enabled:
+                        chunk_objects = await self._ingest_parent_child(
+                            doc.id, chunks, sem
+                        )
+                    else:
+                        chunk_objects = await self._ingest_flat(doc.id, chunks, sem)
+
+                    # Post-atoms-per-document (#pc20260423): chunks no longer carry
+                    # their own atom_id. They inherit circle_tier from the parent
+                    # Document — set here so retrieval's hot-path SQL filter (which
+                    # reads document_chunks.circle_tier without a JOIN) stays valid
+                    # even between document-level tier changes and the subsequent
+                    # AtomService.update_tier cascade.
+                    for chunk in chunk_objects:
+                        chunk.circle_tier = int(doc.circle_tier or 0)
+
+                    chunk_count = len(chunk_objects)
+                    if chunk_objects:
+                        self.db.add_all(chunk_objects)
+
+                    doc.chunk_count = chunk_count
+                    doc.status = DOC_STATUS_COMPLETED
+                    doc.processed_at = datetime.now(UTC).replace(tzinfo=None)
+                    await self.db.commit()
+
+                    # Record metrics on the history handle. The track() context
+                    # manager UPDATEs the row to ``completed`` on clean exit.
+                    hrow.chunks_produced = chunk_count
+                    hrow.chunks_dropped = result.get("chunks_dropped_low_quality")
+                    hrow.ocr_engine = result.get("ocr_engine")
+
+                    # search_vector is a GENERATED STORED column (pc20260529) — the
+                    # 6-way to_tsvector union over FTS_LANGUAGES is computed server-
+                    # side on every INSERT/UPDATE of `content`. No app-side populate
+                    # call needed; UPDATEs to a GENERATED column raise
+                    # `ERROR: column "search_vector" can only be updated to DEFAULT`.
+                    await self.db.refresh(doc)
+
+                    # Fire KG extraction hook (fire-and-forget).
+                    # Skip table/code/formula chunks: Docling flattens table cells into
+                    # repetitive "field = value. field = value." text that confuses the
+                    # LLM and produces hallucinated entities. Entity-rich information
+                    # (names, addresses, organisations) is in text/paragraph chunks.
+                    _KG_SKIP_TYPES = {"table", "code", "formula"}
+                    kg_chunks = [
+                        co.content
+                        for co in chunk_objects
+                        if co.content and co.chunk_type not in _KG_SKIP_TYPES
+                    ]
+                    if kg_chunks:
+                        from utils.hooks import run_hooks
+
+                        # Resolve the document's language from its text so the
+                        # extraction hooks pick the right prompt variant instead
+                        # of always falling back to settings.default_language.
+                        doc_lang = detect_document_language(
+                            field_text, settings.default_language
+                        )
+                        _task = asyncio.create_task(
+                            run_hooks(
+                                "post_document_ingest",
+                                chunks=kg_chunks,
+                                document_id=doc.id,
+                                user_id=user_id,
+                                # field_text = Docling/OCR ∪ raw text-layer union, for
+                                # field extractors (Schicht A). KG hook ignores it via
+                                # **kwargs; it reads entity-rich chunks, not fields.
+                                field_text=field_text,
+                                lang=doc_lang,
+                                # Ingest provenance (§2 D14): lets the Schicht-A
+                                # hook skip meeting transcripts. KG hook ignores
+                                # it via **kwargs.
+                                source=doc.source,
+                            )
+                        )
+                        _background_tasks.add(_task)
+                        _task.add_done_callback(_background_tasks.discard)
+
+                    logger.info(
+                        f"Dokument indexiert: ID={doc.id}, Chunks={chunk_count}"
+                    )
+
+                except _ProcessorFailed:
+                    # Propagate to track() so history row is closed as failed,
+                    # then the outer except catches and returns None.
+                    raise
+                except Exception as e:
+                    doc.status = DOC_STATUS_FAILED
+                    doc.error_message = str(e)
+                    await self.db.commit()
+                    logger.error(f"Fehler beim Indexieren: {e}")
+                    raise
+        except _ProcessorFailed:
+            # Legacy contract preserved: handled Docling failure → return None.
+            return
+
+    async def ingest_document(
+        self,
+        file_path: str,
+        knowledge_base_id: int | None = None,
+        filename: str | None = None,
+        file_hash: str | None = None,
+        user_id: int | None = None,
+        force_ocr: bool = False,
+        trigger: ProcessingTrigger = ProcessingTrigger.INITIAL_INGEST,
+    ) -> Document:
+        """Synchronous wrapper: create the Document row + process inline.
+
+        Used by the chat-upload routes and ``reindex_document``. The
+        main knowledge-base upload path (``/api/knowledge/upload``) is
+        async now (#388) — it calls ``create_document_record`` and
+        enqueues, and the worker pod calls ``process_existing_document``.
+
+        **Lifecycle note.** The returned Document is identical in shape
+        and final state to what the pre-split implementation produced.
+        Internally, however, the row now passes through two commits
+        (``pending`` → ``processing`` → ``completed``/``failed``)
+        instead of one (``processing`` → ``completed``/``failed``).
+        External observers polling mid-ingest may briefly see
+        ``status=pending`` where they previously would have seen
+        ``processing``. This is intentional: the same three-state
+        lifecycle serves both inline and worker paths.
+        """
+        doc = await self.create_document_record(
+            file_path=file_path,
+            knowledge_base_id=knowledge_base_id,
+            filename=filename,
+            file_hash=file_hash,
+        )
+        await self.process_existing_document(
+            document_id=doc.id,
+            force_ocr=force_ocr,
+            user_id=user_id,
+            trigger=trigger,
+        )
+        await self.db.refresh(doc)
+        return doc
+
+    # --------------------------------------------------------------------------
+    # Ingestion Strategies
+    # --------------------------------------------------------------------------
+
+    async def _ingest_flat(self, doc_id: int, chunks: list[dict], sem: asyncio.Semaphore) -> list[DocumentChunk]:
+        """Original flat chunking: each chunk gets an embedding."""
+        from utils.content_quality import is_low_quality_text
+
+        async def _embed_chunk(chunk_data):
+            text_content = chunk_data["text"]
+            if not text_content or not text_content.strip():
+                return None
+            # Belt-and-suspenders filter (the primary gate is in
+            # DocumentProcessor._create_chunks). Catches a chunk that
+            # bypasses the processor — programmatic test harness, future
+            # caller, or a chunker code path that doesn't go through
+            # _create_chunks. Drops the chunk before paying the embed
+            # round-trip.
+            if is_low_quality_text(text_content):
+                logger.warning(
+                    f"🗑️ OCR-quality drop at ingest (flat): doc={doc_id} "
+                    f"chunk_idx={chunk_data.get('chunk_index')} "
+                    f"preview={text_content.strip().replace(chr(10), ' ')[:80]!r}"
+                )
+                return None
+            # Use contextualized text for embedding if available
+            embed_text = chunk_data.get("text_for_embedding", text_content)
+            async with sem:
+                try:
+                    embedding = await self.get_embedding(embed_text)
+                except Exception as e:
+                    logger.warning(f"Embedding-Fehler für Chunk {chunk_data['chunk_index']}: {e}")
+                    return None
+            return DocumentChunk(
+                document_id=doc_id,
+                content=text_content,  # Store original text for display
+                embedding=embedding,
+                chunk_index=chunk_data["chunk_index"],
+                page_number=chunk_data["metadata"].get("page_number"),
+                section_title=", ".join(chunk_data["metadata"].get("headings", [])) or None,
+                chunk_type=chunk_data["metadata"].get("chunk_type", "paragraph"),
+                chunk_metadata=chunk_data["metadata"],
+            )
+
+        results = await asyncio.gather(*[_embed_chunk(cd) for cd in chunks])
+        return [r for r in results if r is not None]
+
+    async def _ingest_parent_child(self, doc_id: int, chunks: list[dict], sem: asyncio.Semaphore) -> list[DocumentChunk]:
+        """Parent-child chunking: small embedded children reference larger context parents.
+
+        Two-phase batched flow (W3 fix):
+          1. Build all parents up-front (no embedding), `add_all` them, single
+             `flush()` to assign every parent.id in one DB round trip.
+          2. Embed every child concurrently in one `asyncio.gather()`, using
+             the now-populated parent.id values.
+
+        Replaces the previous per-group `db.add(parent)` + `db.flush()` loop
+        which made N+1 DB round trips for N parent groups AND serialized child
+        embedding (group N's embeddings couldn't start until group N-1's
+        flush completed). The caller's outer `add_all(chunk_objects)`
+        idempotently re-adds parents — already in the session, so no double
+        INSERT.
+        """
+        # Group consecutive child chunks into parents
+        children_per_parent = max(1, settings.rag_parent_chunk_size // max(settings.rag_child_chunk_size, 1))
+
+        # Phase 1: build all parents (no embedding). Filter blank-text
+        # children once up front so `child_count` metadata, parent_text
+        # construction, and the child-embedding gather all see the same
+        # set — eliminates the metadata overcount that the per-group loop
+        # carried (where child_count = raw len(group) but blanks dropped
+        # out at embedding time, so the live row count was lower).
+        parent_groups: list[tuple[DocumentChunk, list[dict]]] = []
+        for group_start in range(0, len(chunks), children_per_parent):
+            raw_group = chunks[group_start:group_start + children_per_parent]
+            if not raw_group:
+                continue
+
+            from utils.content_quality import is_low_quality_text
+
+            blanks_dropped = sum(
+                1 for c in raw_group
+                if not (c.get("text") and c["text"].strip())
+            )
+            non_blank = [c for c in raw_group if c.get("text") and c["text"].strip()]
+            # Belt-and-suspenders filter (primary gate in
+            # DocumentProcessor._create_chunks). A child that survives
+            # here would still be dropped at the per-child _embed_child
+            # call below; doing it here means we don't even build the
+            # parent group from garbage, which keeps the parent-text
+            # concatenation clean and the child_count metadata honest.
+            quality_dropped = 0
+            group: list[dict] = []
+            for c in non_blank:
+                if is_low_quality_text(c["text"]):
+                    quality_dropped += 1
+                    logger.warning(
+                        f"🗑️ OCR-quality drop at ingest (parent-child): "
+                        f"doc={doc_id} chunk_idx={c.get('chunk_index')} "
+                        f"preview={c['text'].strip().replace(chr(10), ' ')[:80]!r}"
+                    )
+                else:
+                    group.append(c)
+            if not group:
+                continue  # whole group was blank or low-quality — skip entirely
+
+            if blanks_dropped or quality_dropped:
+                logger.debug(
+                    f"Parent group at chunk_index={group_start} dropped "
+                    f"{blanks_dropped} blank + {quality_dropped} low-quality children "
+                    f"({len(group)} retained out of {len(raw_group)})"
+                )
+
+            parent_text = "\n\n".join(c["text"] for c in group)
+            first_meta = group[0]["metadata"]
+            parent = DocumentChunk(
+                document_id=doc_id,
+                content=parent_text,
+                embedding=None,  # Parents are not embedded
+                chunk_index=group_start,
+                page_number=first_meta.get("page_number"),
+                section_title=", ".join(first_meta.get("headings", [])) or None,
+                chunk_type="parent",
+                # child_count now reflects what actually ends up in the DB,
+                # not the pre-filter raw input size.
+                chunk_metadata={"child_count": len(group)},
+            )
+            parent_groups.append((parent, group))
+
+        if not parent_groups:
+            return []
+
+        # Phase 2: single batched insert for all parents — 1 round trip,
+        # populates parent.id for every parent in the list.
+        parents = [p for p, _ in parent_groups]
+        self.db.add_all(parents)
+        await self.db.flush()
+
+        # Phase 3: embed every child concurrently, capturing the now-set parent.id.
+        # `group` is already non-blank AND non-low-quality filtered in phase 1
+        # (the group-building loop drops both). The per-child filter below is
+        # belt-and-suspenders symmetry with _ingest_flat's _embed_chunk —
+        # protects against a future refactor that bypasses the phase-1 loop
+        # (e.g., callers that hand-construct parent_groups without the
+        # filter). Mirrors the flat-path placement so both branches reject
+        # garbage at the same call site.
+        async def _embed_child(chunk_data: dict, parent_id: int) -> DocumentChunk | None:
+            text_content = chunk_data["text"]
+            if is_low_quality_text(text_content):
+                logger.warning(
+                    f"🗑️ OCR-quality drop at _embed_child (defense-in-depth): "
+                    f"doc={doc_id} chunk_idx={chunk_data.get('chunk_index')} "
+                    f"preview={text_content.strip().replace(chr(10), ' ')[:80]!r}"
+                )
+                return None
+            embed_text = chunk_data.get("text_for_embedding", text_content)
+            async with sem:
+                try:
+                    embedding = await self.get_embedding(embed_text)
+                except Exception as e:
+                    logger.warning(f"Embedding-Fehler für Child-Chunk {chunk_data['chunk_index']}: {e}")
+                    return None
+            return DocumentChunk(
+                document_id=doc_id,
+                content=text_content,
+                embedding=embedding,
+                parent_chunk_id=parent_id,
+                chunk_index=chunk_data["chunk_index"],
+                page_number=chunk_data["metadata"].get("page_number"),
+                section_title=", ".join(chunk_data["metadata"].get("headings", [])) or None,
+                chunk_type=chunk_data["metadata"].get("chunk_type", "paragraph"),
+                chunk_metadata=chunk_data["metadata"],
+            )
+
+        child_tasks = [
+            _embed_child(cd, parent.id)
+            for parent, group in parent_groups
+            for cd in group
+        ]
+        child_results = await asyncio.gather(*child_tasks)
+
+        # Reassemble [parent, ...its children, parent, ...its children, ...] —
+        # gather's order matches input order, so child_results[i:i+len(group)]
+        # are this parent's children. Drop None results (embedding failures).
+        all_objects: list[DocumentChunk] = []
+        cursor = 0
+        for parent, group in parent_groups:
+            all_objects.append(parent)
+            group_children = child_results[cursor:cursor + len(group)]
+            all_objects.extend(c for c in group_children if c is not None)
+            cursor += len(group)
+        return all_objects
+
+
+    # ==========================================================================
+    # Similarity Search
+    # ==========================================================================
+
+    async def search(
+        self,
+        query: str,
+        top_k: int | None = None,
+        knowledge_base_id: int | None = None,
+        similarity_threshold: float | None = None,
+        user_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """
+        Sucht relevante Chunks für eine Anfrage.
+
+        Lane C: always delegates to the extracted RAGRetrieval module which
+        applies the circle-tier WHERE filter (`circle_sql.document_chunks_circles_filter`).
+        The legacy inline path was retired with circles v1 — the legacy SQL
+        had no permission filter and would leak chunks across circle boundaries.
+
+        Args:
+            query: Suchanfrage
+            top_k: Anzahl der Ergebnisse (default: settings.rag_top_k)
+            knowledge_base_id: Optional Knowledge Base Filter
+            similarity_threshold: Minimum Similarity (default: settings.rag_similarity_threshold)
+            user_id: Authenticated asker — required for circle filtering. None
+                     reduces results to public-tier only.
+        """
+        from services.rag_retrieval import RAGRetrieval
+        return await RAGRetrieval(self.db).search(
+            query, top_k=top_k, knowledge_base_id=knowledge_base_id,
+            similarity_threshold=similarity_threshold, user_id=user_id,
+        )
+
+    async def get_context(
+        self,
+        query: str,
+        top_k: int | None = None,
+        knowledge_base_id: int | None = None,
+        user_id: int | None = None,
+    ) -> str:
+        """
+        Erstellt einen formatierten Kontext-String für das LLM.
+
+        Lane C: always delegates to RAGRetrieval (circle-aware). See search()
+        for the rationale.
+        """
+        from services.rag_retrieval import RAGRetrieval
+        return await RAGRetrieval(self.db).get_context(
+            query, top_k=top_k, knowledge_base_id=knowledge_base_id, user_id=user_id,
+        )
+
+    def format_context_from_results(self, results: list[dict]) -> str:
+        """Format pre-fetched search results into a context string.
+
+        Delegates to the single circle-aware implementation (RAGRetrieval) so the
+        formatting — including the #686 delimiter-neutralization of untrusted doc
+        fields — lives in ONE place. Previously this was a byte-for-byte copy, a
+        footgun where a field added to one copy would silently miss the other.
+        """
+        from services.rag_retrieval import RAGRetrieval
+        return RAGRetrieval(self.db).format_context_from_results(results)
+
+    # ==========================================================================
+    # Document Management
+    # ==========================================================================
+
+    async def list_documents(
+        self,
+        knowledge_base_id: int | None = None,
+        status: str | None = None,
+        limit: int = 100,
+        offset: int = 0
+    ) -> list[Document]:
+        """Listet Dokumente auf"""
+        stmt = select(Document).order_by(Document.created_at.desc())
+
+        if knowledge_base_id:
+            stmt = stmt.where(Document.knowledge_base_id == knowledge_base_id)
+        if status:
+            stmt = stmt.where(Document.status == status)
+
+        stmt = stmt.limit(limit).offset(offset)
+
+        result = await self.db.execute(stmt)
+        return list(result.scalars().all())
+
+    async def get_document(self, document_id: int) -> Document | None:
+        """Holt ein Dokument nach ID"""
+        stmt = select(Document).where(Document.id == document_id)
+        result = await self.db.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def delete_document(self, document_id: int) -> bool:
+        """Löscht ein Dokument und alle zugehörigen Chunks"""
+        # Prüfe ob Dokument existiert
+        doc = await self.get_document(document_id)
+        if not doc:
+            return False
+
+        # Lösche auch die Datei
+        try:
+            if doc.file_path and os.path.exists(doc.file_path):
+                os.remove(doc.file_path)
+                logger.info(f"Datei gelöscht: {doc.file_path}")
+        except Exception as e:
+            logger.warning(f"Konnte Datei nicht löschen: {e}")
+
+        # Lösche FK-Referenzen aus chat_uploads
+        await self.db.execute(
+            text("UPDATE chat_uploads SET document_id = NULL WHERE document_id = :doc_id"),
+            {"doc_id": document_id}
+        )
+
+        # Purge Schicht A fact atoms FIRST. The document_facts rows cascade-delete
+        # with the document (FK ON DELETE CASCADE), but the atoms each fact is
+        # wrapped in do NOT (the cascade runs the other way: atom→fact). Without
+        # this, deleting a document leaves orphan document_fact atoms with a
+        # dangling source_id — a retrieval/GDPR gap. AtomPurgeService is the
+        # sanctioned delete path (test_no_direct_atom_delete lint); purging the
+        # atom cascades the fact row away.
+        from services.atom_purge_service import AtomPurgeService
+        fact_atom_ids = (await self.db.execute(
+            select(DocumentFact.atom_id).where(DocumentFact.document_id == document_id)
+        )).scalars().all()
+        for aid in fact_atom_ids:
+            if aid:
+                await AtomPurgeService.purge(self.db, atom_id=aid, reason="document_deleted")
+
+        # Lösche zuerst die Chunks (explizit, falls CASCADE nicht greift)
+        chunk_stmt = delete(DocumentChunk).where(DocumentChunk.document_id == document_id)
+        await self.db.execute(chunk_stmt)
+
+        # Dann lösche das Dokument
+        stmt = delete(Document).where(Document.id == document_id)
+        result = await self.db.execute(stmt)
+        await self.db.commit()
+
+        logger.info(f"Dokument gelöscht: ID={document_id}")
+        return result.rowcount > 0
+
+    # ==========================================================================
+    # Knowledge Base Management
+    # ==========================================================================
+
+    async def create_knowledge_base(
+        self,
+        name: str,
+        description: str | None = None
+    ) -> KnowledgeBase:
+        """Erstellt eine neue Knowledge Base"""
+        kb = KnowledgeBase(name=name, description=description)
+        self.db.add(kb)
+        await self.db.commit()
+        await self.db.refresh(kb)
+        logger.info(f"Knowledge Base erstellt: ID={kb.id}, Name={name}")
+        return kb
+
+    async def list_knowledge_bases(self) -> list[KnowledgeBase]:
+        """Listet alle Knowledge Bases auf (without eager-loading documents)"""
+        # Use a count subquery instead of selectinload to avoid loading all documents
+        doc_count_subq = (
+            select(func.count(Document.id))
+            .where(Document.knowledge_base_id == KnowledgeBase.id)
+            .correlate(KnowledgeBase)
+            .scalar_subquery()
+            .label("document_count")
+        )
+        stmt = (
+            select(KnowledgeBase, doc_count_subq)
+            .order_by(KnowledgeBase.created_at.desc())
+        )
+        result = await self.db.execute(stmt)
+        rows = result.all()
+
+        # Attach document_count as a transient attribute
+        kbs = []
+        for kb, doc_count in rows:
+            kb._document_count = doc_count
+            kbs.append(kb)
+        return kbs
+
+    async def get_knowledge_base(self, kb_id: int) -> KnowledgeBase | None:
+        """Holt eine Knowledge Base nach ID"""
+        stmt = (
+            select(KnowledgeBase)
+            .options(selectinload(KnowledgeBase.documents))
+            .where(KnowledgeBase.id == kb_id)
+        )
+        result = await self.db.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def move_documents(
+        self,
+        document_ids: list[int],
+        target_kb_id: int
+    ) -> int:
+        """
+        Verschiebt Dokumente in eine andere Knowledge Base.
+
+        Args:
+            document_ids: Liste der Dokument-IDs
+            target_kb_id: Ziel-Knowledge-Base-ID
+
+        Returns:
+            Anzahl tatsächlich verschobener Dokumente
+
+        Raises:
+            ValueError: wenn Ziel-KB nicht existiert oder inaktiv ist
+        """
+        # Validiere Ziel-KB
+        target_kb = await self.get_knowledge_base(target_kb_id)
+        if not target_kb:
+            raise ValueError(f"Knowledge Base {target_kb_id} nicht gefunden")
+        if not target_kb.is_active:
+            raise ValueError(f"Knowledge Base '{target_kb.name}' ist nicht aktiv")
+
+        # Lade alle Dokumente
+        stmt = select(Document).where(Document.id.in_(document_ids))
+        result = await self.db.execute(stmt)
+        docs = list(result.scalars().all())
+
+        if not docs:
+            raise ValueError("Keine der angegebenen Dokumente gefunden")
+
+        # Verschiebe nur Dokumente die nicht bereits in der Ziel-KB sind
+        moved = 0
+        for doc in docs:
+            if doc.knowledge_base_id != target_kb_id:
+                doc.knowledge_base_id = target_kb_id
+                moved += 1
+
+        if moved > 0:
+            await self.db.commit()
+            logger.info(
+                f"📦 {moved} Dokument(e) nach KB '{target_kb.name}' (ID={target_kb_id}) verschoben"
+            )
+
+        return moved
+
+    async def delete_knowledge_base(self, kb_id: int) -> bool:
+        """Löscht eine Knowledge Base mit allen Dokumenten"""
+        kb = await self.get_knowledge_base(kb_id)
+        if not kb:
+            return False
+
+        # Lösche Dateien aller Dokumente
+        for doc in kb.documents:
+            try:
+                if doc.file_path and os.path.exists(doc.file_path):
+                    os.remove(doc.file_path)
+            except Exception as e:
+                logger.warning(f"Konnte Datei nicht löschen: {e}")
+
+        # Lösche aus DB (Documents + Chunks werden durch cascade gelöscht)
+        stmt = delete(KnowledgeBase).where(KnowledgeBase.id == kb_id)
+        result = await self.db.execute(stmt)
+        await self.db.commit()
+
+        logger.info(f"Knowledge Base gelöscht: ID={kb_id}")
+        return result.rowcount > 0
+
+    # ==========================================================================
+    # Statistics
+    # ==========================================================================
+
+    async def get_stats(self) -> dict[str, Any]:
+        """Gibt Statistiken über die RAG-Datenbank zurück"""
+        doc_count = await self.db.scalar(
+            select(func.count(Document.id))
+        )
+        completed_docs = await self.db.scalar(
+            select(func.count(Document.id)).where(Document.status == DOC_STATUS_COMPLETED)
+        )
+        chunk_count = await self.db.scalar(
+            select(func.count(DocumentChunk.id))
+        )
+        kb_count = await self.db.scalar(
+            select(func.count(KnowledgeBase.id))
+        )
+
+        return {
+            "document_count": doc_count or 0,
+            "completed_documents": completed_docs or 0,
+            "chunk_count": chunk_count or 0,
+            "knowledge_base_count": kb_count or 0,
+            "embedding_model": settings.ollama_embed_model,
+            "embedding_dimension": EMBEDDING_DIMENSION,
+        }
+
+    # ==========================================================================
+    # Utility Methods
+    # ==========================================================================
+
+    async def reindex_fts(self) -> dict[str, Any]:
+        """Rebuild the GIN index over ``document_chunks.search_vector``.
+
+        Post-pc20260529, the column itself is a GENERATED STORED tsvector
+        and always reflects the current ``content`` — no app-side row
+        repopulation is needed or possible (UPDATEs to GENERATED columns
+        raise). This endpoint exists so operators retain a way to rebuild
+        the GIN index if it ever becomes bloated after a large delete /
+        update cycle, or to recover an INVALID index from an interrupted
+        prior CONCURRENTLY build.
+
+        Uses ``REINDEX INDEX CONCURRENTLY`` so retrieval keeps working
+        against the existing index during the rebuild — Postgres swaps
+        the new index in atomically when ready.
+
+        Returns:
+            Dict with index name and reindex outcome.
+        """
+        import time
+
+        from services.database import engine as _async_engine
+
+        index_name = "idx_document_chunks_search_vector_gin"
+        started = time.monotonic()
+        # REINDEX CONCURRENTLY runs OUTSIDE any transaction (Postgres
+        # rule). The request-scoped self.db AsyncSession is in an
+        # autobegun txn, so we open a fresh connection from the shared
+        # async engine and put it in AUTOCOMMIT isolation. This keeps
+        # the operator's parallel queries served by the existing index
+        # — Postgres atomically swaps the rebuilt index in when ready.
+        #
+        # IMPORTANT: AsyncConnection.execution_options() returns a NEW
+        # proxy with the options applied — it does NOT mutate in place.
+        # We MUST rebind `conn` to the returned proxy, otherwise the
+        # subsequent execute() runs on the original connection in
+        # default isolation, asyncpg autobegins a transaction, and
+        # Postgres raises `REINDEX INDEX CONCURRENTLY cannot run inside
+        # a transaction block`. Caught by /review (PR #627) before
+        # first invocation in prod.
+        async with _async_engine.connect() as conn:
+            conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
+            await conn.execute(text(f"REINDEX INDEX CONCURRENTLY {index_name}"))
+        duration_ms = int((time.monotonic() - started) * 1000)
+        logger.info(
+            f"🔄 FTS reindex: REINDEX INDEX CONCURRENTLY {index_name} "
+            f"completed in {duration_ms} ms"
+        )
+        return {
+            "status": "ok",
+            "index": index_name,
+            "duration_ms": duration_ms,
+        }
+
+    async def reindex_document(
+        self,
+        document_id: int,
+        force_ocr: bool = False,
+        trigger: ProcessingTrigger = ProcessingTrigger.USER_REINDEX,
+        user_id: int | None = None,
+    ) -> Document:
+        """Re-process an EXISTING Document in place.
+
+        Drops the document's chunks and runs the ingestion pipeline against
+        the same Document row (no new row created — distinct from
+        ``ingest_document``, which always inserts).
+
+        ``force_ocr`` flips Docling's full-page OCR on. The cleanup script
+        (``bin/purge_low_quality_chunks.py``) passes ``trigger=SCRIPT_PURGE``
+        and ``force_ocr=False`` by DEFAULT (gate-decides) — only ``--force-ocr``
+        passes ``True``. Forcing OCR on a good text-layer PDF degrades it
+        (Schicht A T-A0-2/T-A0-3); the history row records both engine + trigger.
+
+        ``parent_chunk_id`` self-FK was promoted to ``ON DELETE CASCADE`` in
+        pc20260530 — the bulk delete below relies on that for the
+        parent-child layout (parents go first, children cascade).
+        """
+        doc = await self.get_document(document_id)
+        if not doc:
+            raise ValueError(f"Dokument {document_id} nicht gefunden")
+
+        stmt = delete(DocumentChunk).where(DocumentChunk.document_id == document_id)
+        await self.db.execute(stmt)
+        await self.db.commit()
+
+        await self.process_existing_document(
+            document_id=document_id,
+            force_ocr=force_ocr,
+            user_id=user_id,
+            trigger=trigger,
+        )
+        await self.db.refresh(doc)
+        return doc
+
+    async def search_by_document(
+        self,
+        query: str,
+        document_id: int,
+        top_k: int = 5
+    ) -> list[dict[str, Any]]:
+        """
+        Sucht nur innerhalb eines bestimmten Dokuments.
+        """
+        query_embedding = await self.get_embedding(query)
+        embedding_str = f"[{','.join(map(str, query_embedding))}]"
+
+        sql = text("""
+            SELECT
+                dc.id,
+                dc.content,
+                dc.chunk_index,
+                dc.page_number,
+                dc.section_title,
+                dc.chunk_type,
+                1 - (dc.embedding <=> CAST(:embedding AS vector)) as similarity
+            FROM document_chunks dc
+            WHERE dc.document_id = :doc_id
+            AND dc.embedding IS NOT NULL
+            ORDER BY dc.embedding <=> CAST(:embedding AS vector)
+            LIMIT :limit
+        """)
+
+        result = await self.db.execute(
+            sql,
+            {
+                "embedding": embedding_str,
+                "doc_id": document_id,
+                "limit": top_k
+            }
+        )
+        rows = result.fetchall()
+
+        return [
+            {
+                "chunk": {
+                    "id": row.id,
+                    "content": row.content,
+                    "chunk_index": row.chunk_index,
+                    "page_number": row.page_number,
+                    "section_title": row.section_title,
+                    "chunk_type": row.chunk_type,
+                },
+                "similarity": round(float(row.similarity), 4)
+            }
+            for row in rows
+        ]

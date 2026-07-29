@@ -1,0 +1,449 @@
+"""
+Minimal async hook system for the Open-Core plugin architecture.
+
+Plugins (e.g. renfield-twin) register async callbacks for well-known
+lifecycle events. Renfield never crashes due to a plugin error — each
+hook is wrapped in try/except.
+"""
+
+from collections import defaultdict
+from collections.abc import Callable, Coroutine
+from typing import Any
+
+from loguru import logger
+
+HOOK_EVENTS: frozenset[str] = frozenset({
+    "startup",
+    "shutdown",
+    # Late shutdown phase — fires AFTER MCP shutdown, zeroconf stop, and
+    # all other platform-owned teardown. Used by plugins that need to
+    # clean up dependencies the platform was still using during its own
+    # shutdown (e.g. ha_glue's HA/Frigate HTTP client singletons, which
+    # MCP may still invoke during its shutdown sequence). Handlers
+    # receive `app` as the only kwarg. Exceptions from handlers are
+    # logged and ignored — late-shutdown must never block pod exit.
+    "shutdown_finalize",
+    "register_routes",
+    "register_tools",
+    "execute_tool",
+    "post_message",
+    # Synchronous Adaptive-Card build — fired by the WebSocket chat
+    # handler AFTER the agent loop produces its final answer but BEFORE
+    # the `done` marker is sent. Unlike `post_message` (fire-and-forget,
+    # runs after `done`), this hook is awaited inline so the card lands
+    # in the same logical event as the streamed prose — eliminates the
+    # "prose first, card overlays a second later" flip web-chat users
+    # see on release-list and similar card-able responses.
+    #
+    # Kwargs: `tool_summaries: list[tuple[str,str]] | None`,
+    # `assistant_msg: str`, `lang: str`, `user_id: int | None`,
+    # `session_id: str`, `rid: str`. Handlers return a dict
+    # `{"card": <adaptive-card>, "replace_text": <1-line lede>}` (the
+    # `replace_text` key is optional) or None to contribute nothing.
+    #
+    # `run_hooks` does NOT short-circuit — it runs every registered
+    # handler and returns a list of all non-None results. The caller is
+    # responsible for picking `results[0]` (registration order is
+    # precedence) and emitting exactly one card. Handlers MUST be pure
+    # with respect to transport: no WebSocket send, no DB write. The
+    # caller owns emission — a handler that sends a card itself will
+    # double-send (the caller emits results[0] AND the handler already
+    # sent), producing two cards with no warning. Handler exceptions are
+    # caught by `run_hooks` and logged — a card-build failure degrades
+    # to no-card, never blocks the response.
+    "build_assistant_card",
+    "post_document_ingest",
+    "retrieve_context",
+    "pre_agent_context",
+    "pre_save_message",
+    "presence_enter_room",
+    "presence_leave_room",
+    "presence_first_arrived",
+    "presence_last_left",
+    # Time-of-day transition — fired by the lifecycle daypart watcher when the
+    # computed daypart changes (or on the first tick after boot). Lets features
+    # react to day/evening/night boundaries (e.g. satellite LED dimming).
+    # Kwargs: `previous: str` (the prior daypart, or None on first tick),
+    # `current: str` (the new daypart), `local_time: str` (HH:MM in the
+    # configured local timezone).
+    "daypart_changed",
+    "compact_mcp_result",
+    "authenticate",
+    # Pluggable-auth identity resolution — fired ONCE by /auth/login after
+    # any provider (credential-walk winner OR redirect callback) authenticates
+    # a human, BEFORE the JWT is minted. Kwarg: `result: ProviderResult`
+    # (auth/provider_contract.py — the ebongard/renfield#591 cross-repo seam).
+    # The Reva consumer adapts it, runs the canonical-identity join, and
+    # returns the resolved renfield user id (int or str-castable). First
+    # non-None result wins (registration order = precedence). If a consumer is
+    # registered but none resolve, the login is DENIED (no half-bound token).
+    # If NO consumer is registered at all (standalone Renfield), /auth/login
+    # falls back to legacy behavior (JWT from the authenticated User row) —
+    # see the post_authenticate contract docstring in provider_contract.py.
+    "post_authenticate",
+    # Intent classification fallback — fired by the LLM intent dispatcher
+    # when JSON parsing fails and a domain-specific consumer (e.g. HA via
+    # ha_glue) might still recognize the user's intent from raw keywords.
+    # Handlers receive `message: str, lang: str` and return a dict
+    # `{"intent": str, "parameters": dict, "confidence": float}` on success
+    # or None to fall through. First well-shaped non-None result wins —
+    # registration order determines precedence, so earlier-registered
+    # handlers shadow later ones for the same input. The call site
+    # validates each candidate is a dict with an "intent" key before
+    # accepting it.
+    "intent_fallback_resolve",
+    # Entity context for intent classification — fired by OllamaService
+    # .extract_intent to build a domain-specific "available entities" block
+    # that gets injected into the intent prompt. Handlers receive
+    # `message: str, room_context: dict | None, lang: str` and return a
+    # formatted string (multi-line prompt context) or None. First
+    # well-shaped non-None result wins. Empty string fall-through means
+    # "no domain context available" and the intent prompt is built without
+    # an entity list. ha_glue's handler returns the HA entity list filtered
+    # by message keywords.
+    "build_entity_context",
+    # Post-classification validation — fired by OllamaService.extract_intent
+    # AFTER the LLM returns a structured intent. Handlers receive
+    # `intent_data: dict, message: str, lang: str` and return EITHER an
+    # override dict (`{"intent": ..., "parameters": ..., "confidence": ...}`)
+    # that replaces the classification, OR None to leave the classification
+    # unchanged. First well-shaped non-None override wins — registration
+    # order determines precedence. ha_glue's handler uses this to validate
+    # `homeassistant.*` intents against an HA keyword set and fall back to
+    # `general.conversation` when the message doesn't actually contain
+    # HA-shaped words.
+    "validate_classified_intent",
+    # Chat message context established — fired by the WebSocket chat
+    # handler when an authenticated user's message starts processing and
+    # a room context is known. Kwargs: `user_id: int, room_id: int,
+    # room_name: str | None, lang: str`. Handlers return nothing. Used
+    # by ha_glue to register BLE voice-auth presence when a user speaks
+    # from a known room. Platform default (no handler) is a no-op.
+    "chat_context_established",
+    # Privacy-aware TTS gate for notifications — fired by the notification
+    # service when delivering a non-public notification that may require
+    # suppression based on room occupancy. Kwargs: `privacy: str,
+    # target_user_id: int | None, room_id: int | None`. Handlers return
+    # `bool` — True if TTS allowed, False to suppress. First well-shaped
+    # non-None result wins. Platform default (no handler) falls back to
+    # "suppress non-public TTS" as fail-safe.
+    "should_play_tts_for_notification",
+    # Resolve a user's current room — fired by the notification service
+    # when a notification has a target user but no explicit room. Kwargs:
+    # `user_id: int`. Handlers return a dict
+    # `{"room_id": int, "room_name": str}` or None. First well-shaped
+    # non-None result wins. Platform default (no handler) leaves the
+    # notification un-roomed.
+    "resolve_user_current_room",
+    # Reverse lookup of room occupancy. Fired by services that need to know
+    # who is currently in a room (e.g. the Whisper prompt builder uses room
+    # occupancy to bias STT toward likely speaker names when the speaker
+    # has not yet been identified). Kwargs: `room_id: int`. Handlers return
+    # a list of user_ids `list[int]` or None. First well-shaped non-None
+    # result wins. Platform default (no handler): empty list — caller treats
+    # as "occupancy unknown".
+    "resolve_room_occupants",
+    # Build the per-request `initial_prompt` bias string for faster-whisper.
+    # Fired by services that call `transcribe_*` and want a household-aware
+    # vocabulary bias (Phase B-3 of the voice pipeline plan). Kwargs:
+    # `user_id: int | None, room_id: int | None, language: str`. Handlers
+    # return a ~150-200 char prompt string or None to defer to the platform
+    # default. First non-None result wins — registration order determines
+    # precedence. Plugins (e.g. Reva) register before the platform default
+    # so domain-specific vocab biases the platform's household-name list.
+    # The platform default builder pulls user/room names from the DB; see
+    # services/whisper_prompt_builder.py.
+    "build_whisper_initial_prompt",
+    # Broadcast — the household graph (users / rooms) mutated. Fired by
+    # user/room mutation routes (POST/PATCH/DELETE on /api/users, /api/rooms)
+    # and by ha_glue's HA-area sync paths when they auto-create or rename
+    # rooms. Kwargs: `kind: str` ("user" | "room"), `mutation: str`
+    # ("created" | "updated" | "deleted"). Handlers are fire-and-forget;
+    # exceptions are swallowed. Currently consumed by the WhisperPromptBuilder
+    # to drop its 5-min TTL cache so renamed rooms / new users land in the
+    # next STT prompt immediately. Other listeners (future entity-list
+    # caches, intent-context builders) plug in here without further wiring.
+    "household_graph_changed",
+    # Route a chat response's TTS audio to a device output. Fired by
+    # `api/websocket/chat_handler.py` when an LLM response is ready and
+    # the chat session has a room context. Kwargs: `room_context: dict,
+    # response_text: str`. Handlers return `bool` — True if TTS was
+    # handled server-side (ha_glue synthesized + sent to HA media
+    # player or similar), False if the frontend should play it. First
+    # well-shaped result wins. Platform default (no handler): False.
+    "route_chat_tts_to_device_output",
+    # Resolve a room context from a client IP address. Fired by
+    # `api/websocket/chat_handler.py` on WebSocket connect to auto-
+    # detect which room a device is in. Kwargs: `ip_address: str`.
+    # Handlers return a dict (room_id, room_name, device_id, device_name)
+    # or None. First well-shaped result wins. Platform default: None —
+    # chat proceeds without room context.
+    "resolve_room_context_by_ip",
+    # Fetch cached TTS audio by its audio_id. Fired by
+    # `api/routes/voice.py::get_tts_cache` which serves HA media players
+    # that fetch pre-generated TTS audio via HTTP. Kwargs:
+    # `audio_id: str`. Handlers return `bytes | None`. First well-shaped
+    # result wins. Platform default: None — endpoint returns 404.
+    "fetch_tts_audio_cache",
+    # Connected device summary for /health endpoint. Fired by
+    # main.py `/health` to report how many devices (satellites +
+    # Renfield web panels) are currently connected. Handlers return
+    # a dict like `{"connected": int, "active_sessions": int}`.
+    # First well-shaped result wins. Platform default (no handler):
+    # health endpoint reports `{"status": "unknown"}`.
+    "get_connected_device_summary",
+    # Deliver a notification to connected devices. Fired by
+    # `services/notification_service.py::_deliver` after persisting
+    # a Notification row. Handlers receive the Notification ORM
+    # object + `tts: bool` and are responsible for (a) WebSocket
+    # broadcast (b) privacy-gated TTS delivery. Handlers return
+    # `list[str]` of device_ids that actually received the notification.
+    # Platform default (no handler): empty list — notification is
+    # persisted but not broadcast.
+    "deliver_notification",
+    # ---------- Router / orchestrator uplift events ----------
+    # These events are declared here so plugins (e.g. Reva) can register
+    # handlers without register_hook() raising ValueError. Renfield does
+    # not yet fire them — the call-site wiring is the "router / orchestrator
+    # uplift" tracked in the Reva project notes. Declaring the event names
+    # up-front decouples the plugin-side registration from the platform-side
+    # firing, so plugins can ship forward-looking handlers safely.
+    #
+    # See docs/architecture/design-router-uplift.md and
+    # docs/architecture/design-orchestrator-uplift.md for the call-site
+    # design. When Renfield starts firing these events, handlers already
+    # registered in plugins begin participating automatically.
+    #
+    # Return contracts (for plugin authors):
+    #   load_entity_patterns: (no kwargs) -> list[dict] | None
+    #       Return a list of entity pattern dicts to extend Renfield's
+    #       router with plugin-specific recognizers (e.g. Reva's JIRA
+    #       issue keys, release IDs). First non-None result is merged,
+    #       not replaced.
+    #   post_routing: (message, domain, session_id, user_id,
+    #                  entity_matches, layer, confidence) -> None
+    #       Fired after the router classifies a message. Used for
+    #       telemetry and routing-decision persistence.
+    #   extend_orchestrator_roles: (no kwargs) -> list[str] | None
+    #       Return additional role names the orchestrator should
+    #       consider for cross-MCP fan-out.
+    #   pre_orchestration / post_orchestration: (query, plan, results)
+    #       Fired before and after the orchestrator runs its sub-agents
+    #       in parallel. Plugins can inspect or annotate the plan.
+    #   pre_sub_agent / post_sub_agent: (role, query, result)
+    #       Fired around each sub-agent step inside the orchestrator.
+    #   check_output: (content: str, role: str | None, user_id: int | None) -> str | None
+    #       Final gate before returning a response to the user. Handlers
+    #       receive the synthesized response and may return a redacted
+    #       string (used in place of `content`) or None to defer. Used
+    #       by Reva's GDPR / prompt-leakage output guard.
+    #
+    #       SECURITY-CRITICAL: callers should treat handler crashes as
+    #       fail-closed (refuse to send the unredacted text). Use
+    #       `run_hooks_with_errors` instead of `run_hooks` to surface
+    #       failures, then choose a fail-closed response.
+    #   extract_context_vars: (tool_summaries: list, session_id, user_id)
+    #       Fired fire-and-forget after persistence to extract
+    #       per-conversation state (e.g. current_release_id) from tool
+    #       results. Reva's transport.py uses an inline equivalent today;
+    #       this hook will be wired in chat_handler in Phase 2 of the
+    #       orchestrator-uplift project.
+    #   build_synthesis_context: (message, sub_results, lang) -> str | None
+    #       Fired inside QueryOrchestrator._synthesize before the synth
+    #       prompt is templated. Plugins return a text block that gets
+    #       APPENDED to the collected sub-results before the synthesizer
+    #       LLM sees it. Reva uses this to inject a <contacts> block so
+    #       the synthesized prose can mention contact persons. First
+    #       non-None result wins (deterministic ordering by registration).
+    #   synthesis_prompt_override: (message, collected_data, lang) -> str | None
+    #       Fired inside QueryOrchestrator._synthesize to let plugins
+    #       fully replace the default synthesizer prompt template. Plugins
+    #       return the FINAL TEMPLATED PROMPT (already formatted with
+    #       message + collected_data), not a template. None defers to
+    #       Renfield's default. First non-None result wins.
+    "load_entity_patterns",
+    "post_routing",
+    "extend_orchestrator_roles",
+    "pre_orchestration",
+    "post_orchestration",
+    "pre_sub_agent",
+    "post_sub_agent",
+    # Per-request tool filtering for the MAIN agent loop — fired by the
+    # WebSocket chat handler right after AgentToolRegistry.create() and before
+    # AgentService runs, with the classified role (and its `sub_intent`) in
+    # scope. The orchestrator sub-agent path already has `pre_sub_agent`; this
+    # is the symmetric seam for the single-role web-chat loop. Handlers receive
+    # `registry`, `role`, `message` and may mutate `registry._tools` in place to
+    # restrict the tool set (e.g. deterministic sub-intent → tool-set filtering).
+    # Return value is ignored; exceptions are caught (run_hooks) so a faulty
+    # filter degrades to the unfiltered registry rather than breaking the turn.
+    "filter_agent_tools",
+    # Role-specific system prompt for the MAIN agent loop — fired by
+    # AgentService once per request (where the JSON system message is built),
+    # with the classified `role` and `lang` in scope. A handler returns a
+    # string to PREPEND to the system message (e.g. an edition's role-specific
+    # prompt), or None. Renfield does not ship a handler; the default is
+    # byte-identical. Symmetric, for the system prompt, to filter_agent_tools.
+    "agent_system_prompt",
+    "check_output",
+    "extract_context_vars",
+    "build_synthesis_context",
+    "synthesis_prompt_override",
+    # Sub-intent dispatch — fired by chat_handler after AgentRouter
+    # classification when the matched role declares a sub_intent with a
+    # ``dispatch: {type: handler, handler: <name>}`` config. Handlers
+    # receive ``role: str, sub_intent: str, handler_name: str,
+    # message: str, lang: str, session_id, user_id, user_name,
+    # conversation_id, mcp_manager, ctx_vars`` and return either
+    # ``{"handled": True, "answer": str, "card": dict | None,
+    # "entry_mapping": list}`` to fully own the turn (bypassing the
+    # orchestrator and agent loop) or ``None`` to decline. First
+    # plugin returning ``handled=True`` wins. This is the web-chat
+    # equivalent of the Teams transport's ``_DISPATCH_HANDLERS`` table.
+    "dispatch_sub_intent",
+    # Pre-MCP tool call rewrite — fired by ActionExecutor right before
+    # ``MCPManager.execute_tool`` for any ``mcp.*`` intent. Handlers
+    # receive ``intent: str, parameters: dict, user_id: int | None`` and
+    # may return a ``dict`` to **replace** the parameters before the MCP
+    # call, or ``None`` to leave them unchanged. First well-shaped
+    # non-None result wins — registration order determines precedence.
+    # Used by plugins to repair LLM tool calls (e.g. resolve a release
+    # title to its API id when the LLM passed the wrong parameter
+    # shape). Platform default (no handler) is a no-op.
+    "pre_mcp_call",
+    # Pre-MCP tool call gate — fired by ActionExecutor BEFORE
+    # ``pre_mcp_call`` for any ``mcp.*`` intent. Handlers receive
+    # ``intent: str, parameters: dict, user_id: int | None,
+    # voice_originated: bool`` and return:
+    #
+    #   * ``None`` — defer to other handlers / platform (proceed normally)
+    #   * ``{"abort": True, "user_response": <str | dict>}`` — skip the
+    #     tool call. ``user_response`` is returned to the agent loop in
+    #     the synthesized result (string in ``message`` for plain text,
+    #     Adaptive Card dict in ``data`` for rich UI). The synthesized
+    #     result has ``success=False, action_taken=False`` so the agent
+    #     loop does NOT chain a follow-up tool call.
+    #   * ``{"abort": False}`` — explicit allow (currently equivalent to
+    #     None; reserved for future "force-allow over a later abort"
+    #     semantics).
+    #
+    # Multi-handler resolution: ``run_hooks`` filters None and returns
+    # all non-None contributions in registration order. ActionExecutor
+    # iterates and short-circuits on the FIRST ``{"abort": True}`` —
+    # later handlers' aborts are discarded silently. If you need to
+    # observe later handlers' opinions even after an abort, do that
+    # plumbing in your handler, not on the platform side.
+    #
+    # Ordering vs ``pre_mcp_call``: ``verify_tool_call`` runs FIRST.
+    # The gate decides whether to execute at all; param repair is
+    # wasted work if the call is going to be aborted, and an audit log
+    # should record what the LLM intended (pre-rewrite), not the
+    # platform-corrected version. If your ``pre_mcp_call`` handler
+    # normalizes a field a ``verify_tool_call`` policy reads (e.g.
+    # case-folding ``transition_issue.status``), the gate sees the
+    # pre-normalized value. Plugin authors: either move the rewrite to
+    # a different hook or write the policy against the LLM-shaped value.
+    #
+    # Failure semantics: handler exceptions are caught and logged via
+    # ``run_hooks`` — a crashed handler returns no opinion and the call
+    # proceeds. This is fail-OPEN at the platform layer. Plugins that
+    # need fail-CLOSED semantics (e.g. BaFin/regulated tenants where a
+    # crashed gate must not silently allow voice-destructive calls)
+    # MUST add their own outer try/except inside the handler that
+    # converts any exception to an abort sentinel.
+    #
+    # Platform default (no handler) is a no-op — proceeds to
+    # ``pre_mcp_call`` and the MCP call as before.
+    "verify_tool_call",
+})
+
+HookFn = Callable[..., Coroutine[Any, Any, Any]]
+
+_hooks: dict[str, list[HookFn]] = defaultdict(list)
+
+
+def register_hook(event: str, fn: HookFn) -> None:
+    """Register an async callback for *event*. Raises ValueError for unknown events."""
+    if event not in HOOK_EVENTS:
+        raise ValueError(f"Unknown hook event {event!r}. Valid: {sorted(HOOK_EVENTS)}")
+    _hooks[event].append(fn)
+    logger.debug(f"Hook registered: {event} → {getattr(fn, '__qualname__', repr(fn))}")
+
+
+async def run_hooks(event: str, **kwargs: Any) -> list[Any]:
+    """Run all hooks for *event*, return non-None results. Never raises.
+
+    Handler exceptions are caught and logged with full traceback at warning
+    level; the result list contains only successful, non-None contributions.
+    Callers cannot distinguish "no handler registered" from "handler crashed"
+    via the return value alone — use ``run_hooks_with_errors`` when the
+    distinction matters (e.g. fail-closed gates like ``check_output``).
+    """
+    results: list[Any] = []
+    for fn in _hooks.get(event, []):
+        try:
+            result = await fn(**kwargs)
+            if result is not None:
+                results.append(result)
+        except Exception:
+            logger.opt(exception=True).warning(
+                f"Hook {getattr(fn, '__qualname__', repr(fn))} failed for {event}"
+            )
+    return results
+
+
+async def run_hooks_with_errors(
+    event: str, **kwargs: Any,
+) -> tuple[list[Any], list[tuple[HookFn, BaseException]]]:
+    """Like ``run_hooks`` but also returns a list of (handler, exception) pairs.
+
+    Use this for fail-closed semantics: when a handler crash means the
+    caller should refuse the operation rather than silently degrade. The
+    GDPR ``check_output`` gate is the canonical example — a redactor crash
+    must not cause unredacted text to ship.
+
+    Failures are still logged at warning level via the same path as
+    ``run_hooks``; this only changes whether the caller can observe them.
+    """
+    results: list[Any] = []
+    errors: list[tuple[HookFn, BaseException]] = []
+    for fn in _hooks.get(event, []):
+        try:
+            result = await fn(**kwargs)
+            if result is not None:
+                results.append(result)
+        except Exception as e:
+            errors.append((fn, e))
+            logger.opt(exception=True).warning(
+                f"Hook {getattr(fn, '__qualname__', repr(fn))} failed for {event}"
+            )
+    return results, errors
+
+
+def has_hook(event: str) -> bool:
+    """True if at least one handler is registered for *event*.
+
+    Lets a caller distinguish "no consumer registered" from "consumer
+    registered but returned nothing" — `run_hooks` collapses both to an empty
+    list. `/auth/login` uses this for the standalone legacy-fallback decision
+    (see the post_authenticate contract).
+    """
+    return bool(_hooks.get(event))
+
+
+def is_hook_registered(event: str, fn: HookFn) -> bool:
+    """True if *fn* is already registered for *event*.
+
+    Handler-level companion to `has_hook` (which is event-level only). Lets a
+    caller register idempotently — needed where the same registration may run
+    from more than one entry point in a single process (e.g. the document
+    ingest hooks, registered by both the API lifecycle and the worker startup
+    via services/document_ingest_hooks.py). Keeps the internal `_hooks`
+    representation private to this module.
+    """
+    return fn in _hooks.get(event, [])
+
+
+def clear_hooks() -> None:
+    """Remove all registered hooks. Used for test isolation."""
+    _hooks.clear()

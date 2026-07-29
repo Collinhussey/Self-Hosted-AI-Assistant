@@ -1,0 +1,713 @@
+"""
+Agent Router — Classifies user messages into specialized agent roles.
+
+Replaces the ComplexityDetector + ranked intent dual-path with a single
+unified routing step. Every message goes through the router which assigns
+exactly one role (e.g. smart_home, documents, conversation).
+
+Each role defines:
+- Which MCP servers are available (tool filtering)
+- Which internal tools are available
+- Maximum agent loop steps
+- A role-specific prompt key
+"""
+import asyncio
+import json
+import os
+import re
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Optional
+
+import yaml
+from loguru import logger
+
+# Anti-dashboard guard: ``my_dashboard`` is the personal-overview
+# sub_intent. Messages that request a deliverable (status report,
+# release details, explicit list/fetch) must NOT be mis-classified as
+# my_dashboard just because those very words appear in the sub-intent's
+# "NOT for" description clause — the keyword matcher can't parse
+# negation. Shared across dispatch paths (Teams transport + web-chat
+# hook) via _infer_sub_intent.
+_ANTI_DASHBOARD = re.compile(
+    r"\b(erstell\w*|bericht\w*|report\w*|status[\s-]*bericht|"
+    r"details?\s+(?:zu|von|to|of)|suche\w*|alle\s+releases|"
+    r"list(?:|e|en|s|ing)|zeig\s+mir\s+alle|schick\w*|"
+    r"sende\w*|generate\w*|deliveri\w*)\b",
+    re.IGNORECASE,
+)
+
+from services.prompt_manager import prompt_manager
+from utils.config import settings
+from utils.llm_client import (
+    extract_response_content,
+    get_agent_client,
+    get_classification_chat_kwargs,
+    get_dedicated_client,
+)
+
+if TYPE_CHECKING:
+    from services.mcp_client import MCPManager
+    from services.ollama_service import OllamaService
+    from services.reference_resolver import ResolvedMessage
+    from services.semantic_router import SemanticRouter
+
+
+@dataclass
+class AgentRole:
+    """Definition of a specialized agent role."""
+    name: str
+    description: dict[str, str]  # lang -> description
+    mcp_servers: list[str] | None = None  # None = all servers
+    internal_tools: list[str] | None = None  # None = all internal tools
+    max_steps: int = 8
+    prompt_key: str = "agent_prompt"
+    has_agent_loop: bool = True  # False for conversation and knowledge roles
+    model: str | None = None  # Per-role model override
+    ollama_url: str | None = None  # Per-role Ollama URL override
+    sub_intent: str | None = None  # Set per-classification (on returned copy)
+    sub_intent_definitions: dict[str, dict[str, str]] | None = None  # From config
+    utterances: list[str] | None = None  # Example utterances for semantic fast-path
+    keyword_boost: list[str] | None = None  # Keywords that boost this role in semantic router
+    # Opt-in Native Function Calling (OpenAI-style `tools=[]`) for this role.
+    # Default False → ReAct (tool descriptions embedded in the prompt, model
+    # emits JSON action) — the production path. When True AND the agent
+    # client reports supports_native_tools, AgentService passes a tools
+    # schema on every chat call and consumes `message.tool_calls` directly.
+    # Benchmarks show current-generation models regress accuracy in NFC
+    # mode (qwen3.5:27b 8/9 → 6/9, qwen3.6:35b 9/9 → 6/9); keep this flag
+    # at False unless a specific role + model pairing benchmarks clean.
+    native_function_calling: bool = False
+
+
+# Pre-built fallback roles
+CONVERSATION_ROLE = AgentRole(
+    name="conversation",
+    description={"de": "Konversation", "en": "Conversation"},
+    has_agent_loop=False,
+)
+
+KNOWLEDGE_ROLE = AgentRole(
+    name="knowledge",
+    description={"de": "Wissensdatenbank", "en": "Knowledge base"},
+    has_agent_loop=False,
+)
+
+GENERAL_ROLE = AgentRole(
+    name="general",
+    description={"de": "Allgemein", "en": "General"},
+    mcp_servers=None,
+    internal_tools=None,
+    max_steps=12,
+    prompt_key="agent_prompt",
+)
+
+
+def _parse_roles(config: dict) -> dict[str, AgentRole]:
+    """Parse role definitions from YAML config into AgentRole objects."""
+    roles = {}
+    roles_config = config.get("roles", {})
+
+    for name, role_data in roles_config.items():
+        if not isinstance(role_data, dict):
+            continue
+
+        description = role_data.get("description", {})
+        if isinstance(description, str):
+            description = {"de": description, "en": description}
+
+        # Roles without mcp_servers and without prompt_key are non-agent roles
+        has_agent_loop = "prompt_key" in role_data
+
+        # Parse sub_intent_definitions from config
+        sub_intents_raw = role_data.get("sub_intents")
+        if sub_intents_raw and isinstance(sub_intents_raw, dict):
+            sub_intents = {}
+            for si_name, si_val in sub_intents_raw.items():
+                if isinstance(si_val, str):
+                    sub_intents[si_name] = {"de": si_val, "en": si_val}
+                elif isinstance(si_val, dict):
+                    sub_intents[si_name] = si_val
+            sub_intent_definitions = sub_intents if sub_intents else None
+        else:
+            sub_intent_definitions = None
+
+        # Parse utterances for semantic router fast-path
+        utterances_raw = role_data.get("utterances")
+        utterances = [str(u) for u in utterances_raw if u] if isinstance(utterances_raw, list) else None
+
+        # Parse keyword_boost for semantic router disambiguation
+        kb_raw = role_data.get("keyword_boost")
+        keyword_boost = [str(k) for k in kb_raw if k] if isinstance(kb_raw, list) else None
+
+        role = AgentRole(
+            name=name,
+            description=description,
+            mcp_servers=role_data.get("mcp_servers"),
+            internal_tools=role_data.get("internal_tools"),
+            max_steps=role_data.get("max_steps", 8),
+            prompt_key=role_data.get("prompt_key", "agent_prompt"),
+            has_agent_loop=has_agent_loop,
+            model=role_data.get("model"),
+            ollama_url=role_data.get("ollama_url"),
+            sub_intent_definitions=sub_intent_definitions,
+            utterances=utterances,
+            keyword_boost=keyword_boost,
+            native_function_calling=bool(role_data.get("native_function_calling", False)),
+        )
+        roles[name] = role
+
+    return roles
+
+
+def _filter_available_roles(
+    roles: dict[str, AgentRole],
+    connected_servers: list[str] | None = None,
+) -> dict[str, AgentRole]:
+    """Filter out roles whose required MCP servers aren't connected.
+
+    Roles with mcp_servers=None (general) or no agent loop (conversation, knowledge)
+    are always kept.
+    """
+    if connected_servers is None:
+        return roles
+
+    connected_set = set(connected_servers)
+    filtered = {}
+
+    for name, role in roles.items():
+        if not role.has_agent_loop:
+            # conversation, knowledge — always available
+            filtered[name] = role
+        elif role.mcp_servers is None or role.mcp_servers == []:
+            # general or internal-only roles — always available
+            filtered[name] = role
+        else:
+            # Check if at least one required server is connected
+            if any(server in connected_set for server in role.mcp_servers):
+                filtered[name] = role
+            else:
+                logger.debug(
+                    f"Role '{name}' excluded: servers {role.mcp_servers} "
+                    f"not in connected {connected_servers}"
+                )
+
+    return filtered
+
+
+class AgentRouter:
+    """Routes user messages to specialized agent roles via LLM classification."""
+
+    def __init__(
+        self,
+        roles_config: dict,
+        mcp_manager: Optional["MCPManager"] = None,
+        classify_timeout: float = 30.0,
+    ):
+        all_roles = _parse_roles(roles_config)
+        self.classify_timeout = classify_timeout
+
+        # Get connected MCP servers
+        connected_servers = None
+        if mcp_manager:
+            connected_servers = mcp_manager.get_connected_server_names()
+
+        self.roles = _filter_available_roles(all_roles, connected_servers)
+        self._semantic_router = None
+        logger.info(
+            f"AgentRouter initialized: {len(self.roles)} roles available "
+            f"({', '.join(sorted(self.roles.keys()))})"
+        )
+
+    def set_semantic_router(self, router: "SemanticRouter") -> None:
+        """Attach a semantic router for embedding-based fast classification."""
+        self._semantic_router = router
+
+    def get_role(self, name: str) -> AgentRole:
+        """Get a role by name, falling back to general."""
+        return self.roles.get(name, GENERAL_ROLE)
+
+    def role_for_intent(self, intent: str | None) -> str | None:
+        """Map an intent / tool string to the agent role that owns it.
+
+        Backs the chat "Korrigieren & neu beantworten" affordance: the user
+        corrects a mis-classified intent and we re-run the turn forcing the
+        right role (reusing the `role_hint` Layer-0 path). The mapping lives
+        here because `agent_roles.yaml` (ConfigMap-served) is the single source
+        of truth for which role owns which server/tool — the frontend must not
+        duplicate it.
+
+        Recognises the strings the intent-correction dropdown produces:
+        - ``mcp.<server>.<tool>`` -> role whose ``mcp_servers`` contains <server>
+        - ``internal.<x>``        -> role whose ``internal_tools`` lists it
+        - ``knowledge.*``         -> ``documents`` (holds ``internal.knowledge_search``)
+        - ``general.*`` / ``conversation`` -> ``general``
+        - a bare role name        -> itself
+
+        Returns None when nothing matches — the caller then falls back to normal
+        routing (no forced role), so a stale/unknown correction degrades safely.
+        """
+        if not intent:
+            return None
+        # Already a role key (future-proofing / direct role corrections).
+        if intent in self.roles:
+            return intent
+
+        # When several roles share a server/tool (e.g. a broad `routine`
+        # catch-all also lists `jellyfin`), prefer the MOST SPECIFIC role —
+        # the one with the fewest servers/tools — so the catch-all never
+        # shadows the specialized role. Ties break on name for determinism;
+        # independent of YAML/dict ordering.
+        if intent.startswith("mcp."):
+            parts = intent.split(".")
+            if len(parts) >= 2:
+                server = parts[1]
+                candidates = [
+                    (name, role) for name, role in self.roles.items()
+                    if role.mcp_servers and server in role.mcp_servers
+                ]
+                if not candidates:
+                    return None
+                candidates.sort(key=lambda nr: (len(nr[1].mcp_servers), nr[0]))
+                return candidates[0][0]
+            return None
+
+        if intent.startswith("internal."):
+            candidates = [
+                (name, role) for name, role in self.roles.items()
+                if role.internal_tools and intent in role.internal_tools
+            ]
+            if not candidates:
+                return None
+            candidates.sort(key=lambda nr: (len(nr[1].internal_tools), nr[0]))
+            return candidates[0][0]
+
+        if intent.startswith("knowledge."):
+            return "documents" if "documents" in self.roles else None
+
+        if intent.startswith("general.") or intent == "conversation":
+            return "general" if "general" in self.roles else None
+
+        return None
+
+    def _build_role_descriptions(self, lang: str = "de") -> str:
+        """Build compact role descriptions for the classification prompt."""
+        lines = []
+        for name, role in sorted(self.roles.items()):
+            desc = role.description.get(lang, role.description.get("de", name))
+            lines.append(f"- {name}: {desc}")
+            if role.sub_intent_definitions:
+                for si_name, si_desc in role.sub_intent_definitions.items():
+                    si_text = si_desc.get(lang, si_desc.get("de", si_name))
+                    lines.append(f"  > {name}/{si_name}: {si_text}")
+        return "\n".join(lines)
+
+    async def classify_with_context(
+        self,
+        message: str,
+        resolved: "ResolvedMessage | None",
+        ollama: "OllamaService",
+        conversation_history: list[dict] | None = None,
+        context_vars: dict | None = None,
+        lang: str = "de",
+        role_hint: str | None = None,
+    ) -> AgentRole:
+        """Context-aware classification with entity pre-routing and continuity.
+
+        Multi-layer classification pipeline:
+        - Layer 1: Entity ID routing (from resolved.entity_matches, confidence 0.9)
+        - Layer 2: Continuity scoring (active domain + short message boost)
+        - Layer 3: Semantic router (embedding similarity)
+        - Layer 4: LLM fallback
+
+        Args:
+            message: The user's message
+            resolved: ResolvedMessage from reference_resolver (or None)
+            ollama: OllamaService for LLM calls
+            conversation_history: Recent conversation history
+            context_vars: Conversation state dict (may contain _active_domain)
+            lang: Language for prompts
+
+        Returns:
+            The classified AgentRole
+        """
+        # Layer 0: explicit user role hint (command palette "switch role" action).
+        # A soft preference — honored only if the role exists; unknown hints fall
+        # through to normal classification. Sub-intent still inferred for the role.
+        if role_hint and role_hint in self.roles:
+            role = self.roles[role_hint]
+            sub_intent = self._infer_sub_intent(
+                message, role.sub_intent_definitions or {}, lang,
+            ) if role.sub_intent_definitions else None
+            logger.info(f"Router role-hint: '{message[:60]}' -> '{role_hint}'")
+            return replace(role, sub_intent=sub_intent)
+
+        # Layer 1: Entity ID routing — highest confidence, instant
+        if resolved and resolved.entity_matches and resolved.inferred_domain:
+            domain = resolved.inferred_domain
+            if domain in self.roles:
+                role = self.roles[domain]
+                ids = [m.id for m in resolved.entity_matches]
+                sub_intent = self._infer_sub_intent(
+                    message, role.sub_intent_definitions or {}, lang,
+                ) if role.sub_intent_definitions else None
+                logger.info(
+                    f"Router entity-id: '{message[:60]}' -> "
+                    f"'{domain}"
+                    f"{'/' + sub_intent if sub_intent else ''}' "
+                    f"(entities={ids})"
+                )
+                return replace(role, sub_intent=sub_intent)
+
+        # Layer 2: Scored continuity — accumulate signals, penalize domain switches
+        # Ported from Reva's context_router.py::_layer_continuity (proven in production)
+        if context_vars:
+            active_domain = context_vars.get("_active_domain")
+            if active_domain and active_domain in self.roles:
+                score = 0.0
+                signals = []
+                msg_lower = message.lower().strip()
+                words = set(msg_lower.split())
+
+                # Signal 1: Anaphoric reference resolved (entity from resolver)
+                if resolved and getattr(resolved, "context_hints", None) and resolved.inferred_domain:
+                    score += 0.5
+                    signals.append(f"anaphoric->{resolved.inferred_domain}")
+
+                # Signal 2: Short message (shorter = more likely a follow-up)
+                # Short alone is NOT enough — many new-topic queries are short
+                # ("Was kannst du?", "Hallo", "Gibt es Incidents?")
+                word_count = len(words)
+                if word_count <= 3:
+                    score += 0.2
+                    signals.append(f"very_short ({word_count}w)")
+                elif word_count <= 5:
+                    score += 0.1
+                    signals.append(f"short ({word_count}w)")
+
+                # Signal 3: Continuation pattern (word-level, not substring)
+                # These are strong follow-up indicators — boosted to 0.25
+                # Strong continuation (clearly a follow-up)
+                _STRONG_CONTINUATION = (
+                    "und ", "also ", "plus ", "auch ", "ja ", "nein ",
+                    "und?", "ja,", "nein,",
+                    "details ", "mehr ", "davon ", "dazu ",
+                    "darüber ", "genau ",
+                )
+                # Weak continuation (question about the same topic, likely follow-up)
+                _WEAK_CONTINUATION = (
+                    "wer ", "wie ", "was ", "welche ", "zeige ",
+                    "show ", "who ", "what ", "which ",
+                )
+                if any(msg_lower.startswith(p) for p in _STRONG_CONTINUATION):
+                    score += 0.25
+                    signals.append("strong_continuation")
+                elif any(msg_lower.startswith(p) for p in _WEAK_CONTINUATION):
+                    score += 0.15
+                    signals.append("weak_continuation")
+
+                # Signal 4: Recent domain turns (capped lower to prevent over-sticking)
+                domain_turns = int(context_vars.get("_active_domain_turns", "0") or "0")
+                if domain_turns >= 1:
+                    turn_boost = min(0.25, 0.10 + domain_turns * 0.05)
+                    score += turn_boost
+                    signals.append(f"domain_turns={domain_turns} (+{turn_boost:.2f})")
+
+                # Negative signal: Domain-switch keywords for OTHER domains
+                _DOMAIN_KEYWORDS: dict[str, set[str]] = {
+                    "release": {"release", "releases", "deployment", "phase", "gate", "pipeline"},
+                    "jira": {"jira", "issue", "issues", "bug", "bugs", "sprint", "backlog", "epic"},
+                    "itsm": {"incident", "incidents", "störung", "change", "changes", "rfc", "itsm"},
+                    "confluence": {"confluence", "wiki", "doku", "dokumentation", "page", "space"},
+                }
+                # Also include keyword_boost from role config
+                for r_name, r_obj in self.roles.items():
+                    kw_boost = getattr(r_obj, "keyword_boost", None)
+                    if kw_boost:
+                        _DOMAIN_KEYWORDS.setdefault(r_name, set()).update(
+                            k.lower() for k in kw_boost
+                        )
+
+                other_kws: set[str] = set()
+                current_kws: set[str] = set()
+                for domain, kws in _DOMAIN_KEYWORDS.items():
+                    if domain == active_domain:
+                        current_kws.update(kws)
+                    else:
+                        other_kws.update(kws)
+                switch_hits = words & (other_kws - current_kws)
+                if switch_hits:
+                    score -= 0.4
+                    signals.append(f"domain_switch: {', '.join(switch_hits)} (-0.40)")
+
+                score = max(0.0, min(1.0, score))
+
+                if score >= 0.6:
+                    role = self.roles[active_domain]
+                    sub_intent = self._infer_sub_intent(
+                        message, role.sub_intent_definitions or {}, lang,
+                    ) if role.sub_intent_definitions else None
+                    logger.info(
+                        f"Router continuity: '{message[:60]}' -> "
+                        f"'{active_domain}"
+                        f"{'/' + sub_intent if sub_intent else ''}' "
+                        f"(score={score:.2f}: {', '.join(signals)})"
+                    )
+                    return replace(role, sub_intent=sub_intent)
+                elif signals:
+                    logger.debug(
+                        f"Router continuity below threshold: '{message[:60]}' "
+                        f"score={score:.2f} < 0.60: {', '.join(signals)}"
+                    )
+
+        # Layers 3+4: delegate to existing classify()
+        return await self.classify(message, ollama, conversation_history, lang)
+
+    async def classify(
+        self,
+        message: str,
+        ollama: "OllamaService",
+        conversation_history: list[dict] | None = None,
+        lang: str = "de",
+    ) -> AgentRole:
+        """Classify a user message into one agent role.
+
+        Uses a fast LLM call with a compact classification prompt.
+        Falls back to 'general' on parse failure or timeout.
+
+        Args:
+            message: The user's message
+            ollama: OllamaService for LLM calls
+            conversation_history: Recent conversation history for context
+            lang: Language for prompts
+
+        Returns:
+            The classified AgentRole
+        """
+        # Semantic fast path: try embedding-based classification first.
+        # The router now also indexes sub_intent utterances, so a
+        # deliverable-style sub_intent (``my_dashboard``, ``status_report``)
+        # can win over the parent role and bypass the agent loop via the
+        # sub-intent dispatch hook.
+        if self._semantic_router:
+            try:
+                sem_role, sem_sub_intent, sem_sim = await self._semantic_router.classify(message)
+                if sem_role and sem_role in self.roles:
+                    role = self.roles[sem_role]
+                    si_msg = f"/{sem_sub_intent}" if sem_sub_intent else ""
+                    logger.info(
+                        f"Router semantic fast-path: '{message[:60]}' -> "
+                        f"'{sem_role}{si_msg}' (sim={sem_sim:.3f})"
+                    )
+                    # Only propagate sub_intent when the parent role
+                    # actually defines it — otherwise silently drop to
+                    # avoid dispatching against a stale config.
+                    if sem_sub_intent and role.sub_intent_definitions and (
+                        sem_sub_intent in role.sub_intent_definitions
+                    ):
+                        return replace(role, sub_intent=sem_sub_intent)
+                    return replace(role, sub_intent=None)
+            except Exception as e:
+                logger.warning(f"Semantic router failed, falling back to LLM: {e}")
+
+        # Build role descriptions for the prompt
+        role_descriptions = self._build_role_descriptions(lang)
+
+        # Build optional history context
+        history_context = ""
+        if conversation_history:
+            recent = conversation_history[-3:]
+            history_lines = []
+            for msg in recent:
+                role_label = "User" if msg.get("role") == "user" else "Assistant"
+                content = msg.get("content", "")[:200]
+                history_lines.append(f"  {role_label}: {content}")
+            history_context = prompt_manager.get(
+                "router", "history_context_template", lang=lang,
+                history_lines="\n".join(history_lines)
+            )
+
+        # Build classification prompt
+        classify_prompt = prompt_manager.get(
+            "router", "classify_prompt", lang=lang,
+            message=message,
+            history_context=history_context,
+            role_descriptions=role_descriptions,
+        )
+
+        # Get LLM options for router (fast, deterministic)
+        llm_options = prompt_manager.get_config("router", "llm_options") or {
+            "temperature": 0.0, "top_p": 0.1, "num_predict": 128, "num_ctx": 4096
+        }
+
+        # Choose model + client for router classification.
+        # Priority: agent_router_model/url > agent_model/url > intent_model > default
+        router_url = settings.agent_router_url or settings.agent_ollama_url
+        router_model = settings.agent_router_model or settings.ollama_intent_model or settings.ollama_model
+        if router_url:
+            # An explicitly configured router endpoint (AGENT_ROUTER_URL,
+            # falling back to AGENT_OLLAMA_URL) always wins. get_agent_client
+            # would short-circuit to the OpenAI-compat endpoint whenever the
+            # agent tier uses one, sending this small local router model to an
+            # external API that validates model IDs (400) — the router must
+            # keep classifying on its configured endpoint regardless of where
+            # the agent lives. (llama-server URLs still work: create_llm_client
+            # picks the OpenAI-compat adapter for /v1 URLs, and llama-server
+            # ignores the requested model name.)
+            client = get_dedicated_client(router_url)
+        else:
+            client = ollama.client
+
+        try:
+            logger.info(f"Router using model: {router_model}")
+            # Option A: Disable thinking mode for classification tasks
+            classification_kwargs = get_classification_chat_kwargs(router_model)
+            raw_response = await asyncio.wait_for(
+                client.chat(
+                    model=router_model,
+                    messages=[
+                        {"role": "user", "content": classify_prompt},
+                    ],
+                    options=llm_options,
+                    **classification_kwargs,
+                ),
+                timeout=self.classify_timeout,
+            )
+            # Option B: Failsafe for empty content with thinking
+            response_text = extract_response_content(raw_response)
+            logger.info(f"Router LLM raw response: {response_text[:300]}")
+
+            # Parse JSON response
+            role_name, sub_intent = self._parse_classification(response_text)
+            if role_name and role_name in self.roles:
+                role = self.roles[role_name]
+                # Validate sub_intent against role's defined sub_intents
+                valid_sub = None
+                if sub_intent and role.sub_intent_definitions:
+                    # Strip "role/" prefix if LLM included it (e.g. "release/my_dashboard" → "my_dashboard")
+                    clean_sub = sub_intent.split("/", 1)[-1] if "/" in sub_intent else sub_intent
+                    if clean_sub in role.sub_intent_definitions:
+                        valid_sub = clean_sub
+                # Fallback: infer sub_intent from user message keywords
+                # when LLM didn't return one (e.g. prose response)
+                if not valid_sub and role.sub_intent_definitions:
+                    valid_sub = self._infer_sub_intent(
+                        message, role.sub_intent_definitions, lang
+                    )
+                result = replace(role, sub_intent=valid_sub)
+                logger.info(
+                    f"Router classified '{message[:60]}...' as '{role_name}'"
+                    + (f" (sub_intent={valid_sub})" if valid_sub else "")
+                )
+                return result
+
+            logger.warning(
+                f"Router: invalid role '{role_name}' from LLM, "
+                f"falling back to 'general'"
+            )
+            return self.get_role("general")
+
+        except TimeoutError:
+            logger.warning("Router: LLM timeout, falling back to 'general'")
+            return self.get_role("general")
+        except Exception as e:
+            logger.error(f"Router classification failed: {e}")
+            return self.get_role("general")
+
+    @staticmethod
+    def _infer_sub_intent(
+        message: str,
+        definitions: dict[str, dict[str, str]],
+        lang: str = "de",
+    ) -> str | None:
+        """Infer sub_intent by matching user message words against description keywords.
+
+        Called from (a) the LLM fallback path when the router returns
+        prose instead of JSON, (b) the entity-id and continuity fast-
+        paths to keep sub_intent hints across follow-ups. Returns the
+        sub_intent name with the most keyword hits, or None.
+
+        Guard: ``my_dashboard`` is a personal-dashboard intent; messages
+        that clearly request a deliverable ("Statusbericht erstellen",
+        "details zu Release X", "schicke den Bericht") are rejected for
+        my_dashboard even if keywords superficially match — most of
+        those words also appear in my_dashboard's "NOT for" description
+        clause and would otherwise cause false positives.
+        """
+        msg_lower = message.lower()
+        best_name: str | None = None
+        best_hits = 0
+        for si_name, si_desc in definitions.items():
+            # Use the description in the user's language (fallback to de)
+            desc_text = si_desc.get(lang, si_desc.get("de", ""))
+            keywords = [k.strip().lower() for k in desc_text.split(",") if k.strip()]
+            hits = sum(1 for kw in keywords if kw in msg_lower)
+            if hits > best_hits:
+                best_hits = hits
+                best_name = si_name
+        if best_name == "my_dashboard" and _ANTI_DASHBOARD.search(message):
+            return None
+        return best_name if best_hits > 0 else None
+
+    def _parse_classification(self, response_text: str) -> tuple[str | None, str | None]:
+        """Parse the role name and optional sub_intent from the LLM response."""
+        import re
+
+        text = response_text.strip()
+        if not text:
+            return None, None
+
+        # Try direct JSON parse
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed.get("role"), parsed.get("sub_intent")
+        except json.JSONDecodeError:
+            pass
+
+        # Try to find JSON in text
+        match = re.search(r'\{[^}]*"role"\s*:\s*"([^"]+)"[^}]*\}', text)
+        if match:
+            si_match = re.search(r'"sub_intent"\s*:\s*"([^"]+)"', match.group(0))
+            return match.group(1), (si_match.group(1) if si_match else None)
+
+        # Last resort: look for a known role name in the text
+        for role_name in self.roles:
+            if role_name in text.lower():
+                return role_name, None
+
+        return None, None
+
+
+def load_roles_config(config_path: str) -> dict:
+    """Load agent roles configuration from YAML file.
+
+    Supports environment variable substitution in values.
+
+    Args:
+        config_path: Path to agent_roles.yaml
+
+    Returns:
+        Parsed YAML config dict, or empty dict on error
+    """
+    try:
+        with open(config_path, encoding="utf-8") as f:
+            raw = f.read()
+
+        # Substitute environment variables (same pattern as mcp_servers.yaml)
+        import re
+        def _env_sub(match):
+            var_expr = match.group(1)
+            if ":-" in var_expr:
+                var_name, default = var_expr.split(":-", 1)
+                return os.environ.get(var_name, default)
+            return os.environ.get(var_expr, match.group(0))
+
+        raw = re.sub(r'\$\{([^}]+)\}', _env_sub, raw)
+        config = yaml.safe_load(raw)
+        return config or {}
+    except FileNotFoundError:
+        logger.warning(f"Agent roles config not found: {config_path}")
+        return {}
+    except Exception as e:
+        logger.error(f"Failed to load agent roles config: {e}")
+        return {}

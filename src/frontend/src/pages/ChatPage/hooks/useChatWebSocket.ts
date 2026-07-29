@@ -1,0 +1,421 @@
+import { useState, useRef, useCallback, useEffect } from 'react';
+import { debug } from '../../../utils/debug';
+import { getWebSocketUrl } from '../../../utils/env';
+import type { MessageSource } from '../../../types/chat';
+
+export interface BaseWsMessage {
+  type: string;
+  [key: string]: unknown;
+}
+
+export interface StreamMessage extends BaseWsMessage {
+  type: 'stream';
+  content: string;
+}
+
+export interface DoneMessage extends BaseWsMessage {
+  type: 'done';
+  tts_handled?: boolean;
+  intent?: { intent: string; confidence?: number };
+  sources?: MessageSource[];
+  /** Resolved agent role for this turn (item 6 role badge). */
+  role?: string;
+  /** Persisted DB ids for this turn (chat branching). The frontend stamps them
+   *  onto the rendered user/assistant turns so edit/regenerate can fork. */
+  user_message_id?: number;
+  assistant_message_id?: number;
+}
+
+export interface FollowupsMessage extends BaseWsMessage {
+  type: 'followups';
+  suggested_followups: string[];
+}
+
+export interface ActionWsMessage extends BaseWsMessage {
+  type: 'action';
+  intent: { intent?: string; confidence?: number; parameters?: Record<string, unknown> } | string;
+  result: unknown;
+}
+
+export interface RagContextMessage extends BaseWsMessage {
+  type: 'rag_context';
+  has_context: boolean;
+}
+
+export interface IntentFeedbackRequestMessage extends BaseWsMessage {
+  type: 'intent_feedback_request';
+  detected_intent: string;
+  confidence: number;
+  message_text: string;
+}
+
+export interface DocumentProcessingMessage extends BaseWsMessage {
+  type: 'document_processing';
+  filename: string;
+  upload_id: string;
+}
+
+export interface DocumentReadyMessage extends BaseWsMessage {
+  type: 'document_ready';
+  filename: string;
+  document_id: string;
+  upload_id: string;
+}
+
+export interface DocumentErrorMessage extends BaseWsMessage {
+  type: 'document_error';
+  filename: string;
+  error: string;
+  upload_id: string;
+}
+
+// Pushed when async chat-upload text extraction (OCR) finishes — flips the
+// pending attachment chip from "processing" to completed (or failed).
+export interface UploadProcessedMessage extends BaseWsMessage {
+  type: 'upload_processed';
+  upload_id: number;
+  filename: string;
+  status: string;            // "completed" | "failed"
+  text_preview?: string | null;
+  error?: string | null;
+}
+
+// Pushed when an async Paperless commit finishes in the background (consume +
+// deferred PATCH) — carries the final user-facing result to show in chat.
+export interface PaperlessCommittedMessage extends BaseWsMessage {
+  type: 'paperless_committed';
+  status: string;            // "completed" | "failed" | "pending"
+  document_id?: number | null;
+  filename: string;
+  message: string;
+}
+
+// Interactive Paperless confirm card. Pushed when an upload needs the user to
+// resolve ambiguous metadata (correspondent / type / tags). The user picks per
+// field and submits a structured decision back (no free-text parsing).
+export interface PaperlessConfirmOption {
+  action: 'use' | 'create' | 'skip';
+  value: string | null;
+  label: string;
+}
+
+export interface PaperlessConfirmField {
+  idx: number;              // 1-based over the backend proposals list
+  field: string;            // correspondent | document_type | storage_path | tag
+  label: string;            // localized field label from the backend
+  extracted_value: string | null;
+  options: PaperlessConfirmOption[];
+  default: { action: 'use' | 'create' | 'skip'; value: string | null };
+}
+
+export interface PaperlessConfirmRequestMessage extends BaseWsMessage {
+  type: 'paperless_confirm_request';
+  confirm_token: string;
+  attachment_id?: number | null;
+  filename?: string | null;
+  summary: Record<string, unknown>;
+  fields: PaperlessConfirmField[];
+}
+
+export interface AgentThinkingMessage extends BaseWsMessage {
+  type: 'agent_thinking';
+  step?: number;
+  content?: string;
+}
+
+export interface AgentToolCallMessage extends BaseWsMessage {
+  type: 'agent_tool_call';
+  step?: number;
+  tool: string;
+  parameters?: unknown;
+  reason?: string;
+}
+
+export interface AgentToolResultMessage extends BaseWsMessage {
+  type: 'agent_tool_result';
+  step?: number;
+  tool: string;
+  success: boolean;
+  message?: string;
+  data?: unknown;
+}
+
+export interface AgentFederationProgressMessage extends BaseWsMessage {
+  type: 'agent_federation_progress';
+  peer_pubkey: string;
+  peer_display_name: string;
+  label: string;
+  sequence: number;
+}
+
+export interface CardMessage extends BaseWsMessage {
+  type: 'card';
+  card?: Record<string, unknown>;
+  // When present, the frontend overwrites the most recent assistant
+  // bubble's content with this 1-line lede. Lets the backend collapse
+  // a long streamed prose answer when the same information is now in
+  // the card right below it.
+  replace_text?: string;
+}
+
+// Chat artifact frame (Lane A: typed table/list/keyvalue/chart). Mirrors the
+// `card` frame. Multiple same-`id` frames stream/patch one artifact (the first
+// may carry partial:true; later same-id frames append rows/items). The payload
+// `data` is loosely typed — ArtifactRenderer's zod schema is the authoritative
+// shape validator (a bad shape → escaped-text fallback).
+export interface ArtifactWsMessage extends BaseWsMessage {
+  type: 'artifact';
+  artifact: {
+    id: string;
+    kind: string;
+    title?: string;
+    data: unknown;
+    partial?: boolean;
+  };
+  replace_text?: string;
+}
+
+/** Result of an interactive device-control widget interaction (Gen-UI). */
+export interface DeviceActionResultMessage extends BaseWsMessage {
+  type: 'device_action_result';
+  entity_id: string;
+  success: boolean;
+  state?: string;
+  brightness?: number;
+  targetTemp?: number;
+  message?: string;
+}
+
+interface UseChatWebSocketOptions {
+  onStreamChunk?: (content: string) => void;
+  onStreamDone?: (data: DoneMessage) => void;
+  onAction?: (data: ActionWsMessage) => void;
+  onRagContext?: (data: RagContextMessage) => void;
+  onIntentFeedbackRequest?: (data: IntentFeedbackRequestMessage) => void;
+  onDocumentProcessing?: (data: DocumentProcessingMessage) => void;
+  onDocumentReady?: (data: DocumentReadyMessage) => void;
+  onDocumentError?: (data: DocumentErrorMessage) => void;
+  onUploadProcessed?: (data: UploadProcessedMessage) => void;
+  onPaperlessCommitted?: (data: PaperlessCommittedMessage) => void;
+  onPaperlessConfirmRequest?: (data: PaperlessConfirmRequestMessage) => void;
+  onAgentThinking?: (data: AgentThinkingMessage) => void;
+  onAgentToolCall?: (data: AgentToolCallMessage) => void;
+  onAgentToolResult?: (data: AgentToolResultMessage) => void;
+  onAgentFederationProgress?: (data: AgentFederationProgressMessage) => void;
+  onCard?: (data: CardMessage) => void;
+  onArtifact?: (data: ArtifactWsMessage) => void;
+  onFollowups?: (data: FollowupsMessage) => void;
+  onDeviceActionResult?: (data: DeviceActionResultMessage) => void;
+}
+
+/**
+ * Custom hook for managing WebSocket connection to the chat endpoint.
+ * Handles streaming responses, auto-reconnect, and message processing.
+ */
+export function useChatWebSocket({
+  onStreamChunk,
+  onStreamDone,
+  onAction,
+  onRagContext,
+  onIntentFeedbackRequest,
+  onDocumentProcessing,
+  onDocumentReady,
+  onDocumentError,
+  onUploadProcessed,
+  onPaperlessCommitted,
+  onPaperlessConfirmRequest,
+  onAgentThinking,
+  onAgentToolCall,
+  onAgentToolResult,
+  onAgentFederationProgress,
+  onCard,
+  onArtifact,
+  onFollowups,
+  onDeviceActionResult,
+}: UseChatWebSocketOptions = {}) {
+  const [wsConnected, setWsConnected] = useState(false);
+  const wsRef = useRef<WebSocket | null>(null);
+  const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Pending whenReady() resolvers, drained on the next onopen/onclose.
+  const readyResolversRef = useRef<Array<(ok: boolean) => void>>([]);
+
+  const connectWebSocket = useCallback(() => {
+    if (reconnectTimeoutRef.current) {
+      clearTimeout(reconnectTimeoutRef.current);
+      reconnectTimeoutRef.current = null;
+    }
+
+    let wsUrl = getWebSocketUrl();
+    // Append JWT token for WebSocket authentication (falls back to device-token cookie if absent)
+    const accessToken = localStorage.getItem('renfield_access_token');
+    if (accessToken) {
+      const sep = wsUrl.includes('?') ? '&' : '?';
+      wsUrl = `${wsUrl}${sep}token=${accessToken}`;
+    }
+    const ws = new WebSocket(wsUrl);
+
+    ws.onopen = () => {
+      debug.log('WebSocket verbunden');
+      setWsConnected(true);
+      // Wake any callers waiting on whenReady().
+      const pending = readyResolversRef.current.splice(0);
+      pending.forEach((resolve) => resolve(true));
+    };
+
+    ws.onmessage = (event: MessageEvent) => {
+      const data = JSON.parse(event.data as string) as BaseWsMessage;
+
+      if (data.type === 'action') {
+        const msg = data as ActionWsMessage;
+        debug.log('Action ausgeführt:', msg.intent, msg.result);
+        onAction?.(msg);
+      } else if (data.type === 'rag_context') {
+        const msg = data as RagContextMessage;
+        debug.log('RAG Context:', msg.has_context ? 'found' : 'not found');
+        onRagContext?.(msg);
+      } else if (data.type === 'stream') {
+        onStreamChunk?.((data as StreamMessage).content);
+      } else if (data.type === 'done') {
+        onStreamDone?.(data as DoneMessage);
+      } else if (data.type === 'intent_feedback_request') {
+        const msg = data as IntentFeedbackRequestMessage;
+        debug.log('Intent feedback request:', msg.detected_intent);
+        onIntentFeedbackRequest?.(msg);
+      } else if (data.type === 'document_processing') {
+        const msg = data as DocumentProcessingMessage;
+        debug.log('Document processing:', msg.filename);
+        onDocumentProcessing?.(msg);
+      } else if (data.type === 'document_ready') {
+        const msg = data as DocumentReadyMessage;
+        debug.log('Document ready:', msg.filename, 'doc_id:', msg.document_id);
+        onDocumentReady?.(msg);
+      } else if (data.type === 'document_error') {
+        const msg = data as DocumentErrorMessage;
+        debug.log('Document error:', msg.filename, msg.error);
+        onDocumentError?.(msg);
+      } else if (data.type === 'upload_processed') {
+        const msg = data as UploadProcessedMessage;
+        debug.log('Upload processed:', msg.filename, msg.status);
+        onUploadProcessed?.(msg);
+      } else if (data.type === 'paperless_committed') {
+        const msg = data as PaperlessCommittedMessage;
+        debug.log('Paperless committed:', msg.filename, msg.status);
+        onPaperlessCommitted?.(msg);
+      } else if (data.type === 'agent_thinking') {
+        const msg = data as AgentThinkingMessage;
+        debug.log('Agent thinking:', msg.content?.substring(0, 80));
+        onAgentThinking?.(msg);
+      } else if (data.type === 'agent_tool_call') {
+        const msg = data as AgentToolCallMessage;
+        debug.log('Agent tool call:', msg.tool, msg.reason);
+        onAgentToolCall?.(msg);
+      } else if (data.type === 'agent_tool_result') {
+        const msg = data as AgentToolResultMessage;
+        debug.log('Agent tool result:', msg.tool, msg.success ? 'success' : 'failed');
+        onAgentToolResult?.(msg);
+      } else if (data.type === 'agent_federation_progress') {
+        const msg = data as AgentFederationProgressMessage;
+        debug.log('Federation progress:', msg.peer_display_name, msg.label, `seq=${msg.sequence}`);
+        onAgentFederationProgress?.(msg);
+      } else if (data.type === 'followups') {
+        onFollowups?.(data as FollowupsMessage);
+      } else if (data.type === 'card') {
+        debug.log('Card received');
+        onCard?.(data as CardMessage);
+      } else if (data.type === 'artifact') {
+        const msg = data as ArtifactWsMessage;
+        debug.log('Artifact received:', msg.artifact?.kind, msg.artifact?.id, msg.artifact?.partial ? '(partial)' : '');
+        onArtifact?.(msg);
+      } else if (data.type === 'paperless_confirm_request') {
+        const msg = data as PaperlessConfirmRequestMessage;
+        debug.log('Paperless confirm request:', msg.filename, `${msg.fields?.length ?? 0} fields`);
+        onPaperlessConfirmRequest?.(msg);
+      } else if (data.type === 'device_action_result') {
+        onDeviceActionResult?.(data as DeviceActionResultMessage);
+      }
+    };
+
+    ws.onclose = () => {
+      debug.log('WebSocket getrennt');
+      setWsConnected(false);
+      // Don't leave whenReady() callers hanging across a closed socket; the
+      // next reconnect will create a fresh ws with its own onopen drain.
+      const pending = readyResolversRef.current.splice(0);
+      pending.forEach((resolve) => resolve(false));
+      reconnectTimeoutRef.current = setTimeout(connectWebSocket, 3000);
+    };
+
+    ws.onerror = (error: Event) => {
+      console.error('WebSocket error:', error);
+    };
+
+    wsRef.current = ws;
+  }, [onStreamChunk, onStreamDone, onAction, onRagContext, onIntentFeedbackRequest, onDocumentProcessing, onDocumentReady, onDocumentError, onUploadProcessed, onPaperlessCommitted, onPaperlessConfirmRequest, onAgentThinking, onAgentToolCall, onAgentToolResult, onAgentFederationProgress, onCard, onArtifact, onFollowups, onDeviceActionResult]);
+
+  useEffect(() => {
+    connectWebSocket();
+
+    return () => {
+      if (reconnectTimeoutRef.current) {
+        clearTimeout(reconnectTimeoutRef.current);
+      }
+      if (wsRef.current) {
+        wsRef.current.close();
+      }
+    };
+  }, [connectWebSocket]);
+
+  const sendMessage = useCallback((message: unknown): boolean => {
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify(message));
+      return true;
+    }
+    return false;
+  }, []);
+
+  const isReady = useCallback((): boolean => {
+    return Boolean(wsRef.current && wsRef.current.readyState === WebSocket.OPEN);
+  }, []);
+
+  /**
+   * Resolve `true` once the WebSocket reaches OPEN, or `false` on timeout
+   * or abort. Resolves immediately if already OPEN. Used by callers that
+   * need to wait through the page-load handshake before falling back to
+   * a non-WebSocket path.
+   */
+  const whenReady = useCallback(
+    (timeoutMs: number = 3000, signal?: AbortSignal): Promise<boolean> => {
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        return Promise.resolve(true);
+      }
+      if (signal?.aborted) {
+        return Promise.resolve(false);
+      }
+      return new Promise<boolean>((resolve) => {
+        let settled = false;
+        const settle = (ok: boolean) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+          resolve(ok);
+        };
+        const onAbort = () => settle(false);
+        const timer = setTimeout(() => settle(false), timeoutMs);
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+        // The resolver registry is drained by ws.onopen (true) and
+        // ws.onclose (false). Already-settled entries are no-ops.
+        readyResolversRef.current.push(settle);
+      });
+    },
+    [],
+  );
+
+  return {
+    wsConnected,
+    sendMessage,
+    isReady,
+    whenReady,
+    reconnect: connectWebSocket,
+  };
+}

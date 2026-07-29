@@ -1,0 +1,624 @@
+"""
+Renfield - Persönlicher KI-Assistent
+Hauptanwendung mit FastAPI
+"""
+import os
+import sys
+from datetime import UTC, datetime
+
+from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from loguru import logger
+from starlette.middleware.base import BaseHTTPMiddleware
+
+# Logging konfigurieren
+logger.remove()
+logger.add(sys.stderr, level=os.getenv("LOG_LEVEL", "INFO"))
+
+# Lokale Imports
+from api.lifecycle import lifespan
+from api.routes import (
+    atoms,
+    auth,
+    chat,
+    chat_upload,
+    circles,
+    email_ingest,
+    federation_audit,
+    federation_pairing,
+    federation_query,
+    federation_user_links,
+    feedback,
+    folder_ingest,
+    intents,
+    internal_auth,
+    knowledge,
+    meetings,
+    memory,
+    notifications,
+    preferences,
+    projects,
+    roles,
+    skills,
+    speakers,
+    tasks,
+    tool_health,
+    trajectories,
+    users,
+)
+from api.routes import config as config_routes
+from api.routes import knowledge_graph as kg_routes
+from api.routes import mcp as mcp_routes
+from api.routes import settings as settings_routes
+from api.routes import wissensbasis as wissensbasis_routes
+from api.websocket import chat_router, kg_live_router, kiosk_router
+# NOTE: device_router, satellite_router, and the HA-specific REST routers
+# (camera, homeassistant, paperless_audit, presence, rooms, satellites)
+# all moved to ha_glue.api.* and are mounted via the register_routes hook
+# from ha_glue.bootstrap.
+from models.database import User
+from models.permissions import Permission
+from services.api_rate_limiter import setup_rate_limiter
+from services.auth_service import get_current_user, require_permission
+from services.database import AsyncSessionLocal
+from services.ollama_service import OllamaService
+from services.websocket_auth import get_token_store
+from utils.config import settings
+from utils.metrics import setup_metrics
+
+# FastAPI App erstellen
+app = FastAPI(
+    title="Renfield AI Assistant",
+    description="Vollständig offline-fähiger persönlicher KI-Assistent",
+    version="1.0.0",
+    lifespan=lifespan
+)
+
+# Security Headers Middleware (OWASP recommendations)
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    """Add security headers to all responses (OWASP best practices)."""
+
+    # Paths that may be embedded in iframes (e.g. Teams personal tabs).
+    # These get relaxed frame-ancestors and cross-origin policies.
+    EMBEDDABLE_PREFIXES = ("/tab/", "/api/tab/")
+
+    async def dispatch(self, request: Request, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        embeddable = any(path.startswith(p) for p in self.EMBEDDABLE_PREFIXES)
+
+        # Prevent MIME type sniffing
+        response.headers["X-Content-Type-Options"] = "nosniff"
+
+        # Prevent clickjacking
+        if embeddable:
+            response.headers["X-Frame-Options"] = "ALLOW-FROM https://teams.microsoft.com"
+        else:
+            response.headers["X-Frame-Options"] = "DENY"
+
+        # XSS Protection (legacy, but still useful for older browsers)
+        response.headers["X-XSS-Protection"] = "1; mode=block"
+
+        # Referrer Policy
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+
+        # Permissions Policy (restrict browser features)
+        response.headers["Permissions-Policy"] = (
+            "accelerometer=(), camera=(), geolocation=(), gyroscope=(), "
+            "magnetometer=(), microphone=(self), payment=(), usb=()"
+        )
+
+        # Spectre/Meltdown protection + SharedArrayBuffer for WASM (Safari)
+        if embeddable:
+            response.headers["Cross-Origin-Opener-Policy"] = "unsafe-none"
+            response.headers["Cross-Origin-Embedder-Policy"] = "unsafe-none"
+            response.headers["Cross-Origin-Resource-Policy"] = "cross-origin"
+        else:
+            response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+            response.headers["Cross-Origin-Embedder-Policy"] = "require-corp"
+            response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+
+        # Content Security Policy
+        if embeddable:
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; "
+                "script-src 'self' 'unsafe-inline' https://res.cdn.office.net; "
+                "style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data: blob:; "
+                "font-src 'self' data:; "
+                "connect-src 'self'; "
+                "frame-ancestors teams.microsoft.com *.microsoft.com *.skype.com;"
+            )
+        else:
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; "
+                "script-src 'self' 'unsafe-inline'; "
+                "style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data: blob:; "
+                "font-src 'self' data:; "
+                "connect-src 'self' ws: wss:; "
+                "media-src 'self' blob:; "
+                "frame-ancestors 'none';"
+            )
+
+        # API responses must never be HTTP-cached. If a transient HTML/SPA
+        # fallback is ever served for an /api path (e.g. during a backend
+        # rollout), caching it would replay a non-JSON body to the SPA.
+        # Only default when the route hasn't set its own policy (e.g. the TTS
+        # cache route sets no-cache for DLNA renderers — don't clobber it).
+        if path.startswith("/api/") and "cache-control" not in response.headers:
+            response.headers["Cache-Control"] = "no-store"
+
+        return response
+
+
+app.add_middleware(SecurityHeadersMiddleware)
+
+# CORS Middleware - configured via settings
+_cors_origins = (
+    ["*"] if settings.cors_origins == "*"
+    else [origin.strip() for origin in settings.cors_origins.split(",")]
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_credentials=settings.cors_origins != "*",
+    allow_methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+)
+
+# Prometheus Metrics (opt-in via METRICS_ENABLED=true)
+setup_metrics(app)
+
+# REST API Rate Limiting
+setup_rate_limiter(app)
+
+# REST API Routers
+app.include_router(auth.router, prefix="/api/auth", tags=["Authentication"])
+# Unauthenticated-by-design token oracle for downstream services (voice-server
+# callback/registry auth) — opaque 401s; constrain reach at the network layer.
+app.include_router(internal_auth.router, prefix="/api/internal", tags=["Internal"])
+app.include_router(roles.router, prefix="/api/roles", tags=["Roles"])
+app.include_router(users.router, prefix="/api/users", tags=["Users"])
+app.include_router(chat.router, prefix="/api/chat", tags=["Chat"])
+app.include_router(chat_upload.router, prefix="/api/chat", tags=["Chat Upload"])
+app.include_router(tasks.router, prefix="/api/tasks", tags=["Tasks"])
+if settings.features["voice"]:
+    from api.routes import voice
+    app.include_router(voice.router, prefix="/api/voice", tags=["Voice"])
+# HA-specific REST routers (camera, homeassistant, satellites, rooms,
+# presence, paperless_audit) moved to ha_glue.api.routes and are
+# mounted via the register_routes hook in ha_glue/bootstrap.py.
+app.include_router(settings_routes.router, prefix="/api/settings", tags=["Settings"])
+app.include_router(config_routes.router, prefix="/api/config", tags=["Config"])
+app.include_router(speakers.router, prefix="/api/speakers", tags=["Speakers"])
+app.include_router(knowledge.router, prefix="/api/knowledge", tags=["Knowledge"])
+app.include_router(folder_ingest.router, prefix="/api/folder-ingest", tags=["Folder Ingest"])
+app.include_router(email_ingest.router, prefix="/api/email-ingest", tags=["Email Ingest"])
+app.include_router(memory.router, prefix="/api/memory", tags=["Memory"])
+app.include_router(preferences.router, prefix="/api/preferences", tags=["Preferences"])
+app.include_router(projects.router, prefix="/api/projects", tags=["Projects"])
+app.include_router(meetings.router, prefix="/api/meetings", tags=["Meetings"])
+app.include_router(mcp_routes.router, prefix="/api/mcp", tags=["MCP"])
+app.include_router(intents.router, prefix="/api/intents", tags=["Intents"])
+app.include_router(feedback.router, prefix="/api/feedback", tags=["Feedback"])
+app.include_router(skills.router, prefix="/api/skills", tags=["Skills"])
+app.include_router(trajectories.router, prefix="/api/trajectories", tags=["Trajectories"])
+app.include_router(tool_health.router, prefix="/api/tool-health", tags=["Tool Health"])
+app.include_router(notifications.router, prefix="/api/notifications", tags=["Notifications"])
+app.include_router(kg_routes.router, prefix="/api/knowledge-graph", tags=["Knowledge Graph"])
+app.include_router(wissensbasis_routes.router, prefix="/api/wissensbasis", tags=["Wissensbasis - Graph"])
+app.include_router(atoms.router, prefix="/api/atoms", tags=["Circles - Atoms"])
+app.include_router(circles.router, prefix="/api/circles", tags=["Circles - Membership"])
+app.include_router(federation_pairing.router, prefix="/api/federation", tags=["Federation - Pairing"])
+app.include_router(federation_query.router, prefix="/api/federation", tags=["Federation - Query"])
+app.include_router(federation_audit.router, prefix="/api/federation", tags=["Federation - Audit"])
+app.include_router(federation_user_links.router, prefix="/api/federation", tags=["Federation - Identity Links"])
+
+# WebSocket Routers
+app.include_router(chat_router, tags=["WebSocket Chat"])
+# satellite_router + device_router mounted via ha_glue register_routes hook.
+if settings.knowledge_graph_enabled:
+    app.include_router(kg_live_router, tags=["WebSocket Knowledge Graph"])
+# Kiosk push hub (/ws/kiosk) — ADMIN-gated live wall-display projection.
+app.include_router(kiosk_router, tags=["WebSocket Kiosk"])
+
+
+# WebSocket for Wake Word Detection (Server-Side Fallback)
+@app.websocket("/ws/wakeword")
+async def wakeword_websocket(websocket: WebSocket):
+    """
+    WebSocket endpoint for server-side wake word detection.
+
+    This is a fallback for clients where browser-based WASM detection
+    is not available or performant.
+
+    Protocol:
+    - Client sends: Raw audio bytes (16-bit PCM, 16kHz, mono)
+                   Expected: 2560 bytes per chunk (1280 samples * 2 bytes)
+    - Server sends: JSON messages
+                   {"type": "ready"} - Service is ready
+                   {"type": "wakeword_detected", "keyword": str, "score": float}
+                   {"type": "error", "message": str}
+    """
+    await websocket.accept()
+    logger.info("🎤 Wake word WebSocket connection established")
+
+    try:
+        from services.wakeword_service import get_wakeword_service
+
+        service = get_wakeword_service()
+
+        # Check if service is available
+        if not service.available:
+            await websocket.send_json({
+                "type": "error",
+                "message": "OpenWakeWord not installed on server"
+            })
+            await websocket.close()
+            return
+
+        # Load model if not already loaded
+        if not service.load_model():
+            await websocket.send_json({
+                "type": "error",
+                "message": "Failed to load wake word model"
+            })
+            await websocket.close()
+            return
+
+        # Signal ready
+        await websocket.send_json({
+            "type": "ready",
+            "keywords": service.keywords,
+            "threshold": service.threshold
+        })
+
+        # Process audio chunks
+        while True:
+            # Receive audio chunk
+            audio_bytes = await websocket.receive_bytes()
+
+            # Process chunk
+            result = service.process_audio_chunk(audio_bytes)
+
+            # Send detection if wake word found
+            if result.get("detected"):
+                await websocket.send_json({
+                    "type": "wakeword_detected",
+                    "keyword": result["keyword"],
+                    "score": result["score"]
+                })
+
+    except WebSocketDisconnect:
+        logger.info("👋 Wake word WebSocket connection closed")
+    except Exception as e:
+        logger.error(f"❌ Wake word WebSocket error: {e}")
+        try:
+            await websocket.send_json({
+                "type": "error",
+                "message": str(e)
+            })
+        except Exception:
+            pass  # WebSocket may already be closed
+        await websocket.close()
+
+
+# Health Check Endpoints
+@app.get("/health")
+async def health_check():
+    """Quick health check for load balancers.
+
+    Includes `prompt_hashes` (12-char SHA-256 prefixes per loaded YAML file)
+    so deploy verification can confirm a release actually changed the prompts.
+    Used by Reva's audit trail and the deployment-verification check.
+    """
+    try:
+        from services.prompt_manager import prompt_manager
+        prompt_hashes = prompt_manager.prompt_hashes
+    except Exception:
+        # Health endpoint must never fail — if PromptManager isn't ready, omit the field.
+        prompt_hashes = {}
+    return {"status": "ok", "prompt_hashes": prompt_hashes}
+
+
+_health_redis_client = None
+
+
+def _get_health_redis_client():
+    """Lazy shared Redis client for health checks."""
+    global _health_redis_client
+    if _health_redis_client is None:
+        import redis.asyncio as aioredis
+        _health_redis_client = aioredis.from_url(settings.redis_url)
+    return _health_redis_client
+
+
+@app.get("/health/ready")
+async def readiness_check():
+    """Kubernetes readiness probe - checks all dependencies."""
+    from sqlalchemy import text
+
+    checks = {}
+    overall_healthy = True
+
+    # Database check
+    try:
+        async with AsyncSessionLocal() as db:
+            await db.execute(text("SELECT 1"))
+        checks["database"] = {"status": "healthy"}
+    except Exception as e:
+        logger.warning(f"Health check: database unhealthy: {e}")
+        checks["database"] = {"status": "unhealthy", "error": "connection failed"}
+        overall_healthy = False
+
+    # Ollama check
+    try:
+        ollama = app.state.ollama if hasattr(app.state, "ollama") else None
+        if ollama:
+            checks["ollama"] = {"status": "healthy", "model": settings.ollama_model}
+        else:
+            checks["ollama"] = {"status": "degraded", "error": "not initialized"}
+    except Exception as e:
+        logger.warning(f"Health check: ollama unhealthy: {e}")
+        checks["ollama"] = {"status": "unhealthy", "error": "connection failed"}
+        overall_healthy = False
+
+    # Redis check (optional)
+    try:
+        r = _get_health_redis_client()
+        await r.ping()
+        checks["redis"] = {"status": "healthy"}
+    except Exception as e:
+        logger.warning(f"Health check: redis degraded: {e}")
+        checks["redis"] = {"status": "degraded", "error": "connection failed"}
+        # Redis is optional, don't fail health check
+
+    # Connected devices count via hook — ha_glue's handler reports
+    # DeviceManager state. Platform-only deploys (no handler) report
+    # "unknown".
+    try:
+        from utils.hooks import run_hooks
+        results = await run_hooks("get_connected_device_summary")
+        device_summary = None
+        for result in results:
+            if isinstance(result, dict):
+                device_summary = result
+                break
+        if device_summary is not None:
+            checks["devices"] = {"status": "healthy", **device_summary}
+        else:
+            checks["devices"] = {"status": "unknown"}
+    except Exception:
+        checks["devices"] = {"status": "unknown"}
+
+    status = "healthy" if overall_healthy else "unhealthy"
+    status_code = 200 if overall_healthy else 503
+
+    return JSONResponse(
+        content={
+            "status": status,
+            "version": "1.0.0",
+            "checks": checks,
+            "timestamp": datetime.now(UTC).replace(tzinfo=None).isoformat()
+        },
+        status_code=status_code
+    )
+
+
+@app.get("/health/live")
+async def liveness_check():
+    """Kubernetes liveness probe - just checks if app is running."""
+    return {"status": "alive", "timestamp": datetime.now(UTC).replace(tzinfo=None).isoformat()}
+
+
+# WebSocket Token Generation Endpoint
+@app.post("/api/ws/token")
+async def create_ws_token(
+    device_id: str = None,
+    device_type: str = None,
+    current_user: User | None = Depends(get_current_user),
+):
+    """
+    Generate a WebSocket authentication token.
+
+    Only relevant when WS_AUTH_ENABLED=true.
+    In production, this endpoint should be protected by authentication.
+    """
+    if not settings.ws_auth_enabled:
+        return {
+            "token": None,
+            "message": "WebSocket authentication is disabled",
+            "expires_in": None
+        }
+
+    # Security review H1: this endpoint historically minted a device token to
+    # ANY caller (it declared `current_user` but never checked it). When WS auth
+    # is on, require an authenticated user — satellites authenticate with their
+    # enrollment PSK on the register frame, not via this faucet.
+    if current_user is None:
+        raise HTTPException(status_code=401, detail="Authentication required")
+
+    token_store = get_token_store()
+    token = token_store.create_token(
+        device_id=device_id,
+        device_type=device_type
+    )
+
+    return {
+        "token": token,
+        "expires_in": settings.ws_token_expire_minutes * 60,
+        "protocol_version": settings.ws_protocol_version
+    }
+
+
+# Admin Endpoint /admin/refresh-keywords moved to
+# ha_glue.api.admin (mounted via the register_routes hook from
+# ha_glue.bootstrap). Platform-only deploys without ha_glue simply
+# don't have the endpoint — any attempt to POST to it returns 404.
+
+
+# Admin Endpoint: Re-Embed All Tables
+@app.post("/admin/reembed")
+async def reembed_all(
+    user=Depends(require_permission(Permission.ADMIN)),
+):
+    """
+    Re-generate embeddings for all tables using the current embed model.
+
+    Useful after switching to a new embedding model. Iterates over all tables
+    with embedding columns in batches of 50, skipping individual errors.
+
+    Requires: admin permission (when auth is enabled)
+    """
+    from sqlalchemy import func, select
+
+    from models.database import (
+        ConversationMemory,
+        DocumentChunk,
+        EpisodicMemory,
+        IntentCorrection,
+        KGEntity,
+        Notification,
+        NotificationSuppression,
+    )
+    from utils.llm_client import get_embed_client
+
+    BATCH_SIZE = 50
+
+    # Table configs: (model, text_extractor_fn, label)
+    table_configs = [
+        (DocumentChunk, lambda r: r.content, "document_chunks"),
+        (ConversationMemory, lambda r: r.content, "conversation_memories"),
+        # Reva has thousands of episodic_memories rows; without this entry
+        # /admin/reembed silently skipped all of them on a model switch.
+        # `summary` is the primary content (NOT NULL); topic + outcome add
+        # cheap context without much noise.
+        (EpisodicMemory,
+         lambda r: f"{r.summary} {r.topic or ''} {r.outcome or ''}".strip(),
+         "episodic_memories"),
+        (IntentCorrection, lambda r: r.message_text, "intent_corrections"),
+        (Notification, lambda r: f"{r.title} {r.message}", "notifications"),
+        (NotificationSuppression, lambda r: r.event_pattern, "notification_suppressions"),
+        (KGEntity, lambda r: r.name, "kg_entities"),
+    ]
+
+    # Route through the EMBED tier, not the default chat tier. Previously this
+    # used get_default_client() which resolves to the chat-tier llama-server
+    # (no `--embedding` flag) — every re-embed call returned HTTP 501
+    # "This server does not support embeddings". get_embed_client() respects
+    # LLM_OPENAI_EMBED_BASE_URL / OLLAMA_EMBED_URL.
+    client = get_embed_client()
+    embed_model = (
+        settings.llm_openai_embed_model
+        or settings.ollama_embed_model
+    )
+    counts: dict[str, int] = {}
+    errors: dict[str, int] = {}
+
+    async with AsyncSessionLocal() as db:
+        for model_cls, text_fn, label in table_configs:
+            # Count total records
+            total_result = await db.execute(select(func.count(model_cls.id)))
+            total = total_result.scalar() or 0
+
+            if total == 0:
+                logger.info(f"⏭️ {label}: no records, skipping")
+                counts[label] = 0
+                continue
+
+            updated = 0
+            error_count = 0
+            offset = 0
+
+            while offset < total:
+                result = await db.execute(
+                    select(model_cls)
+                    .order_by(model_cls.id)
+                    .offset(offset)
+                    .limit(BATCH_SIZE)
+                )
+                batch = list(result.scalars().all())
+                if not batch:
+                    break
+
+                for record in batch:
+                    try:
+                        text = text_fn(record)
+                        if not text or not text.strip():
+                            continue
+                        response = await client.embeddings(
+                            model=embed_model,
+                            prompt=text,
+                        )
+                        record.embedding = response.embedding
+                        updated += 1
+                    except Exception as e:
+                        error_count += 1
+                        logger.warning(
+                            f"⚠️ {label} id={record.id}: embedding failed: {e}"
+                        )
+
+                await db.commit()
+                offset += BATCH_SIZE
+
+            counts[label] = updated
+            if error_count:
+                errors[label] = error_count
+            logger.info(f"✅ {label}: {updated}/{total} re-embedded")
+
+    result = {"counts": counts, "model": embed_model}
+    if errors:
+        result["errors"] = errors
+    return result
+
+
+# Debug Endpoint: Test Intent Extraction
+@app.post("/debug/intent")
+async def debug_intent(
+    message: str,
+    user = Depends(require_permission(Permission.ADMIN))
+):
+    """
+    Teste Intent-Extraction für eine Nachricht
+
+    Nützlich zum Debuggen von Intent-Erkennungsproblemen
+
+    Requires: admin permission (when auth is enabled)
+    """
+    try:
+        ollama: OllamaService = app.state.ollama
+        intent = await ollama.extract_intent(message)
+
+        return {
+            "message": message,
+            "intent": intent,
+            "timestamp": datetime.now(UTC).replace(tzinfo=None).isoformat()
+        }
+    except Exception as e:
+        logger.error(f"❌ Intent Debug Fehler: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# Root Endpoint
+@app.get("/")
+async def root():
+    """API Root"""
+    return {
+        "name": "Renfield AI Assistant",
+        "version": "1.0.0",
+        "status": "online",
+        "docs": "/docs"
+    }
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(
+        "main:app",
+        host="0.0.0.0",
+        port=8000,
+        reload=True,
+        log_level="info"
+    )

@@ -1,0 +1,2524 @@
+"""
+Agent Service — ReAct Agent Loop for multi-step tool chaining.
+
+Implements a Reason + Act loop where the LLM iteratively:
+1. Decides which tool to call (or produces a final answer)
+2. Receives the tool result
+3. Decides the next step
+
+Uses structured JSON protocol for robustness with local models.
+"""
+import asyncio
+import json
+import re
+import time
+from collections.abc import AsyncGenerator
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Optional
+
+from loguru import logger
+
+from services.agent_tools import AgentToolRegistry, unsanitize_tool_name
+from services.prompt_manager import prompt_manager
+from utils.circuit_breaker import agent_circuit_breaker
+from utils.config import settings
+from utils.prompt_safety import neutralize_delimiters
+from utils.llm_client import (
+    extract_response_content,
+    get_agent_client,
+    get_classification_chat_kwargs,
+    use_openai_for_tier,
+)
+from utils.token_counter import token_counter
+
+if TYPE_CHECKING:
+    from services.action_executor import ActionExecutor
+    from services.agent_router import AgentRole
+    from services.ollama_service import OllamaService
+
+
+# --- Plugin-observable ContextVars ------------------------------------------
+# Populated during AgentService.run(); consumed by plugins to read real
+# per-request state after the agent loop completes. Reset to None at the start
+# of each run so values never leak between requests.
+#
+# token_budget_info: {"utilization": float, "truncated": bool, "passes": list[str]}
+#   utilization  — fraction of context window used on the most recent
+#                  _enforce_token_budget call in the current run
+#   truncated    — whether that most recent call triggered at least one
+#                  reduction pass
+#   passes       — names of reduction passes that ran during that most recent
+#                  call (for debugging)
+#
+#   IMPORTANT — "last call wins" semantics: _enforce_token_budget runs once
+#   per agent step, and each invocation overwrites this ContextVar. If step 1
+#   truncated aggressively but step 3 stayed under threshold, plugins reading
+#   after run() returns see truncated=False (the step-3 state). Plugins that
+#   need cross-step aggregation must subscribe to the record_budget_reduction
+#   counter instead, which accumulates across the entire run.
+#   A future per-step list shape is tracked as tech debt upstream.
+#
+# token_usage_info: {"input_tokens": int, "output_tokens": int, "total_tokens": int}
+#   Real per-request totals from AgentContext.get_token_usage(), aggregated
+#   across all LLM calls in the run (budget enforcement, agent steps, summary).
+#   Unlike token_budget_info, these counts are cumulative over the whole run.
+
+token_budget_info: ContextVar[dict | None] = ContextVar("token_budget_info", default=None)
+token_usage_info: ContextVar[dict | None] = ContextVar("token_usage_info", default=None)
+
+
+def _compress_history_message(content: str, max_chars: int = 500) -> str:
+    """Compress a conversation history message for the agent prompt.
+
+    Action result blocks can be very large (full document lists, base64 data).
+    This extracts the essential summary and truncates the natural-language response.
+    """
+    if not content:
+        return ""
+
+    # Split action result prefix from the natural-language response
+    # Format: "[Aktionsergebnis — ...: \n<data>]\n\n<response>"
+    action_prefix = ""
+    response_text = content
+    if content.startswith("[Aktionsergebnis"):
+        # Find the closing bracket
+        bracket_end = content.find("]\n\n")
+        if bracket_end > 0:
+            action_block = content[1:bracket_end]  # strip [ and ]
+            response_text = content[bracket_end + 3:]
+
+            # Extract intent and first few result items from the action block
+            # Typical format: "Aktionsergebnis — ...: \nmcp.paperless.search_documents → 75 Ergebnisse:\n  - id=2299, title=..."
+            lines = action_block.split("\n")
+            # Keep header + up to 3 result items
+            compressed_lines = []
+            item_count = 0
+            for line in lines:
+                if line.strip().startswith("- "):
+                    item_count += 1
+                    if item_count <= 3:
+                        compressed_lines.append(line)
+                    elif item_count == 4:
+                        compressed_lines.append("  ... (weitere Ergebnisse gekürzt)")
+                else:
+                    compressed_lines.append(line)
+            action_prefix = "[" + "\n".join(compressed_lines) + "] "
+
+    # Truncate the natural-language response
+    remaining = max(100, max_chars - len(action_prefix))
+    if len(response_text) > remaining:
+        response_text = response_text[:remaining] + "..."
+
+    return action_prefix + response_text
+
+
+@dataclass
+class AgentStep:
+    """Represents one step in the Agent Loop."""
+    step_number: int
+    step_type: str  # "thinking" | "tool_call" | "tool_result" | "final_answer" | "error"
+    content: str = ""
+    tool: str | None = None
+    parameters: dict | None = None
+    reason: str | None = None
+    success: bool | None = None
+    data: dict | None = None
+
+
+@dataclass
+class AgentContext:
+    """Accumulated context for the Agent Loop."""
+    original_message: str
+    steps: list[AgentStep] = field(default_factory=list)
+    tool_results: list[dict] = field(default_factory=list)
+
+    # Maximum number of steps to include in the prompt (sliding window)
+    # With 32k context window, we can keep all steps from a typical agent run
+    MAX_HISTORY_STEPS: int = settings.agent_history_limit
+
+    # Blob store for large binary data (base64) passed between tool steps.
+    # Keys are "$blob:stepN_fieldname", values are the actual base64 strings.
+    blob_store: dict[str, str] = field(default_factory=dict)
+
+    # Metadata for blobs (filename, mime_type) keyed by step number.
+    # E.g. {2: {"filename": "invoice.pdf", "mime_type": "application/pdf"}}
+    blob_meta: dict[int, dict[str, str]] = field(default_factory=dict)
+
+    # Track tools that return empty results (for empty-result loop detection)
+    empty_results_per_tool: dict[str, int] = field(default_factory=dict)
+
+    # Extracted context variables from tool results (for follow-up queries)
+    extracted_vars: dict[str, Any] = field(default_factory=dict)
+
+    # Adaptive tool result budget (set by _enforce_token_budget, 0=unlimited)
+    tool_result_budget_chars: int = 0
+
+    # Self-learning Phase 1: IDs of procedural skills that were injected
+    # into THIS turn's prompt. The post-turn task (see AgentService.run's
+    # finally block) calls SkillService.record_outcome(skill_id, success)
+    # for each, where success = "the turn ended with a final_answer and no
+    # tool errors in the trace".
+    injected_skill_ids: list[int] = field(default_factory=list)
+
+    # Per-turn caches for the self-learning prompt blocks. _build_agent_prompt
+    # runs once per ReAct iteration AND up to 5 times more during
+    # _enforce_token_budget reduction passes, so naively recomputing the skill
+    # find_similar + tool-health warnings inside it issues 8-15 Ollama
+    # embedding round-trips + DB queries per turn for the SAME user message.
+    # We cache the rendered block + the matched-skill-id list on first
+    # compute and reuse it for the rest of the turn. The user message,
+    # asker_id, and (post-preselect) candidate-tool set are invariant after
+    # _run_impl enters the ReAct loop, so the cache is correct for the turn.
+    # Sentinel meaning: None = not yet computed; "" = computed and produced
+    # an empty block (no skills matched / no warnings). Both shapes are
+    # checked via `is not None` so the empty-block case still hits the cache.
+    _learned_skills_cache: str | None = None
+    _tool_health_cache: str | None = None
+
+    # Token tracking
+    total_input_tokens: int = 0
+    total_output_tokens: int = 0
+
+    def track_tokens(self, prompt: str, response: str = "") -> None:
+        """Track token usage for monitoring and budget management."""
+        self.total_input_tokens += token_counter.count(prompt)
+        if response:
+            self.total_output_tokens += token_counter.count(response)
+
+    def get_token_usage(self) -> dict:
+        """Get total token usage statistics."""
+        return {
+            "input_tokens": self.total_input_tokens,
+            "output_tokens": self.total_output_tokens,
+            "total_tokens": self.total_input_tokens + self.total_output_tokens,
+        }
+
+    def build_history_prompt(self, lang: str = "de") -> str:
+        """
+        Build prompt section from accumulated step history.
+
+        Uses a sliding window to limit context size and prevent token overflow.
+        Only the last MAX_HISTORY_STEPS steps are included in the prompt.
+
+        Args:
+            lang: Language for the history prompt (de/en)
+        """
+        if not self.steps:
+            return ""
+
+        # Sliding window: only include last N steps
+        recent_steps = self.steps[-self.MAX_HISTORY_STEPS:]
+
+        # Language-specific labels
+        if lang == "en":
+            header = "PREVIOUS STEPS:"
+            step_label = "Step"
+            tool_called = "Tool '{tool}' called"
+            result_label = "Result:"
+            error_label = "Error:"
+            no_result = "No result"
+        else:
+            header = "BISHERIGE SCHRITTE:"
+            step_label = "Schritt"
+            tool_called = "Tool '{tool}' aufgerufen"
+            result_label = "Ergebnis:"
+            error_label = "Fehler:"
+            no_result = "Kein Ergebnis"
+
+        lines = [header]
+        for step in recent_steps:
+            if step.step_type == "tool_call":
+                tool_text = tool_called.format(tool=step.tool)
+                # #686: tool-call args can carry attacker-influenced strings the
+                # agent lifted from untrusted content; json.dumps does NOT escape
+                # < / [, so neutralize the serialized params before the prompt.
+                params_json = neutralize_delimiters(
+                    json.dumps(step.parameters, ensure_ascii=False)
+                )
+                lines.append(
+                    f"  {step_label} {step.step_number}: {tool_text}"
+                    f" mit {params_json}"
+                )
+            elif step.step_type == "tool_result":
+                if step.data is not None:
+                    budget = self.tool_result_budget_chars
+                    content = _serialize_for_prompt(step.data, budget_chars=budget)
+                else:
+                    content = step.content[:8000] if step.content else no_result
+                tool_name = step.tool or "unknown"
+                # #686: neutralize structural delimiters in untrusted tool output
+                # (and the tool name) so a crafted MCP/tool result can't forge or
+                # close the <tool_result> boundary and inject instructions.
+                safe_content = neutralize_delimiters(content)
+                safe_tool = neutralize_delimiters(tool_name)
+                lines.append(f"  <tool_result tool=\"{safe_tool}\">")
+                lines.append(f"  {result_label} {safe_content}")
+                lines.append("  </tool_result>")
+            elif step.step_type == "error":
+                # #686: error text can echo attacker-influenced provider/exception
+                # strings into the same unframed scratchpad — neutralize it too.
+                lines.append(f"  {error_label} {neutralize_delimiters(step.content[:1500])}")
+
+        return "\n".join(lines)
+
+    def truncate_history_results(self, max_chars: int = 500) -> None:
+        """Truncate tool result content in history steps to save tokens."""
+        for step in self.steps:
+            if step.step_type == "tool_result" and step.content and len(step.content) > max_chars:
+                step.content = step.content[:max_chars] + "...[truncated]"
+
+    def record_empty_result(self, tool: str) -> None:
+        """Record that a tool returned an empty result."""
+        self.empty_results_per_tool[tool] = self.empty_results_per_tool.get(tool, 0) + 1
+
+    def has_repeated_empty(self, tool: str, threshold: int = 2) -> bool:
+        """Check if a tool has returned empty results repeatedly."""
+        return self.empty_results_per_tool.get(tool, 0) >= threshold
+
+    def detect_infinite_loop(self, min_repetitions: int = 3) -> bool:
+        """
+        Detect if the agent is stuck in an infinite loop.
+
+        Checks if the last N tool calls are identical (same tool + same parameters).
+
+        Args:
+            min_repetitions: Minimum number of identical calls to trigger detection
+
+        Returns:
+            True if infinite loop detected, False otherwise
+        """
+        # Get recent tool calls
+        tool_calls = [
+            (s.tool, json.dumps(s.parameters or {}, sort_keys=True))
+            for s in self.steps
+            if s.step_type == "tool_call"
+        ]
+
+        if len(tool_calls) < min_repetitions:
+            return False
+
+        # Check if last N calls are identical
+        recent = tool_calls[-min_repetitions:]
+        return len(set(recent)) == 1
+
+
+def _is_empty_result(result: dict) -> bool:
+    """Detect if a tool result is effectively empty (0 results).
+
+    Checks the result message for common empty-list patterns from
+    Jellyfin, Paperless, and other search APIs.
+    """
+    msg = result.get("message", "")
+    if not msg or msg in ("Kein Ergebnis", "No result"):
+        return True
+    # Check for common empty-list patterns in JSON responses
+    for pattern in (
+        '"TotalRecordCount":0', '"TotalRecordCount": 0',
+        '"total":0', '"total": 0',
+        '"items":[]', '"items": []',
+        '"Items":[]', '"Items": []',
+    ):
+        if pattern in msg:
+            return True
+    return False
+
+
+def _truncate(text: str, max_length: int = settings.agent_response_truncation) -> str:
+    """Truncate text to max_length with ellipsis."""
+    if len(text) <= max_length:
+        return text
+    return text[:max_length] + "..."
+
+
+def _serialize_for_prompt(data: any, budget_chars: int = 0) -> str:
+    """Serialize structured tool result data for the LLM prompt.
+
+    Handles format normalization (MCP wrapper, local tool dicts, plain text),
+    array item limiting, and always produces valid JSON or text.
+
+    Args:
+        data: The structured data from step.data (dict, list, or MCP wrapper).
+        budget_chars: Maximum chars for the serialized output (0 = unlimited).
+
+    Returns:
+        A valid JSON string or plain text — never broken mid-field.
+    """
+    if data is None:
+        return ""
+
+    # Unwrap MCP format: [{"type": "text", "text": "{...json...}"}]
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        first = data[0]
+        if first.get("type") == "text" and "text" in first:
+            text_val = first["text"]
+            try:
+                data = json.loads(text_val)
+            except (json.JSONDecodeError, TypeError):
+                # Plain text MCP result
+                if not budget_chars or len(text_val) <= budget_chars:
+                    return text_val
+                return text_val[:budget_chars] + "\n...[truncated text]"
+
+    # Serialize to JSON
+    serialized = json.dumps(data, ensure_ascii=False)
+
+    # If within budget (or no budget), return as-is
+    if not budget_chars or len(serialized) <= budget_chars:
+        return serialized
+
+    # Over budget: reduce structurally
+    if isinstance(data, list) and len(data) > 1:
+        # Binary search for max items that fit
+        original_len = len(data)
+        lo, hi = 1, len(data)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            candidate = json.dumps(data[:mid], ensure_ascii=False)
+            if len(candidate) <= budget_chars - 60:
+                lo = mid
+            else:
+                hi = mid - 1
+        result = json.dumps(data[:lo], ensure_ascii=False)
+        return result + f"\n(showing {lo} of {original_len} items)"
+
+    if isinstance(data, dict):
+        # Remove largest fields until it fits (work on a copy)
+        reduced = dict(data)
+        by_size = sorted(
+            reduced.keys(),
+            key=lambda k: len(json.dumps(reduced[k], ensure_ascii=False)),
+            reverse=True,
+        )
+        removed = []
+        for key in by_size:
+            if not removed and len(json.dumps(reduced, ensure_ascii=False)) <= budget_chars:
+                break
+            removed.append(key)
+            del reduced[key]
+            if len(json.dumps(reduced, ensure_ascii=False)) <= budget_chars - 80:
+                break
+        return json.dumps(reduced, ensure_ascii=False) + f"\n(fields omitted: {', '.join(removed)})"
+
+    # Scalar or other — return as-is (already over budget but can't reduce structurally)
+    return serialized
+
+
+# LLM option defaults — used as fallback if prompts/agent.yaml lacks the key.
+# YAML always wins when present (keys defined at the bottom of agent.yaml).
+# Centralizing the defaults here so they aren't duplicated as inline literals
+# at each call site, where they previously read like the source of truth.
+_DEFAULT_LLM_OPTIONS = {
+    "temperature": 0.1, "top_p": 0.2, "num_predict": 2048, "num_ctx": 32768,
+}
+_DEFAULT_LLM_OPTIONS_RETRY = {
+    "temperature": 0.3, "top_p": 0.4, "num_predict": 2048, "num_ctx": 32768,
+}
+_DEFAULT_LLM_OPTIONS_SUMMARY = {
+    "temperature": 0.3, "num_predict": 1500, "num_ctx": 32768,
+}
+_DEFAULT_LLM_OPTIONS_TOOL_PRESELECT = {
+    # 512, not 120: reasoning models spend completion budget on hidden
+    # reasoning tokens BEFORE the visible JSON. At 120 the entire budget was
+    # consumed by reasoning and the content came back empty, so pre-selection
+    # failed to parse on every turn (wasting the call and stuffing ALL tools
+    # into the agent prompt). 512 survives moderate reasoning while keeping
+    # the call cheap; non-reasoning models are unaffected (they stop early).
+    "temperature": 0, "num_predict": 512, "num_ctx": 4096,
+}
+
+# Hard workflow prerequisites: a tool the pre-selection LLM may pick cannot
+# function without its companion(s), so they are re-added even when the LLM
+# prunes them. STRUCTURAL dependencies, not preferences: internal.play_radio
+# plays a TuneIn station_id that ONLY mcp.radio.search_stations can resolve —
+# drop the search tool and the agent guesses an id and loops.
+_REQUIRED_TOOL_COMPANIONS: dict[str, tuple[str, ...]] = {
+    "internal.play_radio": ("mcp.radio.search_stations",),
+}
+
+
+def _with_required_companions(selected_names: list[str]) -> list[str]:
+    """Expand a selected-tool-name list with the structural prerequisites of any
+    selected tool (see ``_REQUIRED_TOOL_COMPANIONS``). Pure, order-stable, and
+    dedup-safe — unknown tools are untouched. Filtering to actually-available
+    tools happens at the call site, so naming a companion that the current role
+    lacks is harmless.
+    """
+    out = list(selected_names)
+    seen = set(out)
+    for name in selected_names:
+        for companion in _REQUIRED_TOOL_COMPANIONS.get(name, ()):
+            if companion not in seen:
+                out.append(companion)
+                seen.add(companion)
+    return out
+
+
+def _llm_options_or_default(prompt_key: str, fallback: dict) -> dict:
+    """Resolve LLM options from prompts/agent.yaml, falling back to a default.
+
+    Uses explicit `is None` rather than truthiness so an empty/falsy YAML
+    value (`{}`, `None` from a missing key, etc.) is distinguished — an
+    explicit `{}` from YAML is honoured (no inherited options),
+    while a missing key falls through to the in-code fallback.
+    """
+    cfg = prompt_manager.get_config("agent", prompt_key)
+    return cfg if cfg is not None else fallback
+
+
+async def _apply_agent_system_prompt_hook(
+    json_system_message: str, role: Any, lang: str | None
+) -> str:
+    """Let a plugin prepend a role-specific system prompt to the agent's system message.
+
+    Fires the ``agent_system_prompt`` hook (``role``, ``lang``). The first
+    handler returning a non-empty string has it PREPENDED to ``json_system_message``
+    (which carries the "respond only with JSON" format directive); the full ReAct
+    format + tools live in the user-message ``agent_prompt``, so prepending adds
+    role identity without disturbing the format contract.
+
+    Fail-open by contract: with 0 handlers (e.g. standalone Renfield) the input is
+    returned unchanged — byte-identical — and any handler error is swallowed so a
+    misbehaving plugin can never break the agent loop.
+    """
+    try:
+        from utils.hooks import run_hooks
+
+        results = await run_hooks("agent_system_prompt", role=role, lang=lang)
+        role_sys = next(
+            (r for r in (results or []) if isinstance(r, str) and r.strip()), None
+        )
+        if role_sys:
+            return role_sys + "\n\n" + json_system_message
+    except Exception as e:  # pragma: no cover - defensive
+        logger.debug(f"agent_system_prompt hook skipped: {e}")
+    return json_system_message
+
+
+# Fields that contain large binary data (base64-encoded)
+_BLOB_FIELDS = {"content_base64"}
+
+
+def _extract_blobs(data: any, step_num, blob_store: dict[str, str], blob_meta: dict[int, dict[str, str]] | None = None) -> any:
+    """
+    Extract large binary fields from tool result data, store them in the
+    blob store, and replace with $blob:stepN_field references.
+
+    Handles nested JSON strings from MCP tool results (e.g.
+    [{"type": "text", "text": '{"content_base64": "..."}'}]).
+
+    Returns a modified copy of the data with blobs replaced by references.
+    """
+    if isinstance(data, dict):
+        result = {}
+        for key, value in data.items():
+            if key in _BLOB_FIELDS and isinstance(value, str) and len(value) > 500:
+                ref = f"$blob:step{step_num}_{key}"
+                blob_store[ref] = value
+                size_kb = len(value) * 3 // 4 // 1024  # approx decoded size
+                result[key] = ref
+                result[f"_{key}_size"] = f"{size_kb}KB"
+                logger.debug(f"🗄️ Stored blob {ref} ({size_kb}KB)")
+                # Store metadata (filename, mime_type) for auto-attach
+                if blob_meta is not None:
+                    # Extract integer step from "2" or "2_0" (list index suffix)
+                    if isinstance(step_num, int):
+                        step_key = step_num
+                    else:
+                        base = str(step_num).split("_")[0]
+                        step_key = int(base) if base.isdigit() else None
+                    if step_key is not None:
+                        meta = blob_meta.setdefault(step_key, {})
+                        if "filename" in data:
+                            meta["filename"] = data["filename"]
+                        if "mime_type" in data:
+                            meta["mime_type"] = data["mime_type"]
+                        meta["blob_ref"] = ref
+            elif key == "text" and isinstance(value, str) and "content_base64" in value:
+                # MCP raw_data format: {"type": "text", "text": "<json_string>"}
+                # Parse the nested JSON, extract blobs, re-serialize
+                try:
+                    parsed = json.loads(value)
+                    cleaned = _extract_blobs(parsed, step_num, blob_store, blob_meta)
+                    result[key] = json.dumps(cleaned, ensure_ascii=False)
+                except (json.JSONDecodeError, TypeError):
+                    result[key] = value
+            elif isinstance(value, (dict, list)):
+                result[key] = _extract_blobs(value, step_num, blob_store, blob_meta)
+            else:
+                result[key] = value
+        return result
+    elif isinstance(data, list):
+        return [_extract_blobs(item, f"{step_num}_{i}", blob_store, blob_meta) for i, item in enumerate(data)]
+    return data
+
+
+def _resolve_blobs(params: any, blob_store: dict[str, str]) -> any:
+    """
+    Resolve $blob:stepN_field references in tool call parameters back to
+    actual data from the blob store.
+    """
+    if isinstance(params, dict):
+        return {k: _resolve_blobs(v, blob_store) for k, v in params.items()}
+    elif isinstance(params, list):
+        return [_resolve_blobs(item, blob_store) for item in params]
+    elif isinstance(params, str) and params.startswith("$blob:") and params in blob_store:
+        logger.debug(f"🗄️ Resolved blob reference {params}")
+        return blob_store[params]
+    return params
+
+
+def _fix_json_control_chars(raw: str) -> str:
+    """Escape literal control characters inside JSON string values.
+
+    Some LLMs (e.g. Qwen3) emit literal newlines/tabs inside JSON strings
+    instead of the required \\n / \\t escapes, causing json.loads to fail.
+    This walks the string tracking in-string state and replaces only control
+    chars that appear inside quoted strings.
+    """
+    out: list[str] = []
+    in_string = False
+    escape = False
+    for ch in raw:
+        if escape:
+            out.append(ch)
+            escape = False
+            continue
+        if ch == '\\' and in_string:
+            out.append(ch)
+            escape = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            out.append(ch)
+            continue
+        if in_string and ord(ch) < 0x20:
+            if ch == '\n':
+                out.append('\\n')
+            elif ch == '\r':
+                out.append('\\r')
+            elif ch == '\t':
+                out.append('\\t')
+            else:
+                out.append(f'\\u{ord(ch):04x}')
+            continue
+        out.append(ch)
+    return ''.join(out)
+
+
+def _parse_agent_json(raw: str) -> dict | None:
+    """
+    Robustly parse JSON from LLM output.
+
+    Handles:
+    - Clean JSON (including deeply nested structures)
+    - Markdown code blocks (```json ... ```)
+    - JSON embedded in text
+    - Common formatting issues
+    """
+    raw = raw.strip()
+    if not raw:
+        return None
+
+    # Method 1: Direct parse (handles clean JSON of any nesting depth)
+    try:
+        result = json.loads(raw)
+        if isinstance(result, dict):
+            return result
+    except json.JSONDecodeError:
+        pass
+
+    # Method 1.5: Fix unescaped control characters in string values
+    fixed = _fix_json_control_chars(raw)
+    if fixed != raw:
+        try:
+            result = json.loads(fixed)
+            if isinstance(result, dict):
+                return result
+        except json.JSONDecodeError:
+            pass
+
+    # Method 2: Markdown code block
+    if "```" in raw:
+        match = re.search(r'```(?:json)?\s*(\{.*\})\s*```', raw, re.DOTALL)
+        if match:
+            try:
+                result = json.loads(match.group(1))
+                if isinstance(result, dict):
+                    return result
+            except json.JSONDecodeError:
+                pass
+
+    # Method 3: Find balanced JSON object using brace counting
+    start = raw.find('{')
+    if start >= 0:
+        depth = 0
+        in_string = False
+        escape = False
+        for i in range(start, len(raw)):
+            c = raw[i]
+            if escape:
+                escape = False
+                continue
+            if c == '\\' and in_string:
+                escape = True
+                continue
+            if c == '"' and not escape:
+                in_string = not in_string
+                continue
+            if in_string:
+                continue
+            if c == '{':
+                depth += 1
+            elif c == '}':
+                depth -= 1
+                if depth == 0:
+                    candidate = raw[start:i + 1]
+                    try:
+                        result = json.loads(candidate)
+                        if isinstance(result, dict):
+                            return result
+                    except json.JSONDecodeError:
+                        break
+
+    # Method 4: Trim after last closing brace (last resort)
+    if '}' in raw:
+        trimmed = raw[:raw.rfind('}') + 1]
+        # Find the first opening brace
+        first_brace = trimmed.find('{')
+        if first_brace >= 0:
+            try:
+                result = json.loads(trimmed[first_brace:])
+                if isinstance(result, dict):
+                    return result
+            except json.JSONDecodeError:
+                pass
+
+    return None
+
+
+class AgentService:
+    """
+    ReAct Agent Loop — iteratively calls tools until a final answer is produced.
+
+    Usage:
+        async for step in agent.run(message, ollama, executor, ...):
+            # step is an AgentStep with step_type and content
+            await websocket.send_json(step_to_ws_message(step))
+    """
+
+    def __init__(
+        self,
+        tool_registry: AgentToolRegistry,
+        max_steps: int | None = None,
+        step_timeout: float | None = None,
+        total_timeout: float | None = None,
+        role: Optional["AgentRole"] = None,
+    ):
+        self.tool_registry = tool_registry
+        self.role = role
+        # Role overrides take priority, then explicit params, then settings
+        self.max_steps = max_steps or (role.max_steps if role else None) or settings.agent_max_steps
+        self.step_timeout = step_timeout or settings.agent_step_timeout
+        self.total_timeout = total_timeout or settings.agent_total_timeout
+        self._prompt_key = (role.prompt_key if role else None) or "agent_prompt"
+        self._role = role  # exposed to the agent_system_prompt hook (plugin role prompts)
+        self._preselected_tools: dict | None = None
+
+    def _should_use_native_fc(self, agent_client) -> bool:
+        """Whether this step should use native function calling.
+
+        Requires both the role to opt in (``native_function_calling: true``
+        in ``config/agent_roles.yaml``) AND the agent client to advertise
+        ``supports_native_tools = True``. Default is False so the ReAct
+        path stays unchanged for every role that hasn't explicitly opted in.
+
+        Benchmarks (docs/qwen3.6-benchmark-full-2026-04-21.md and
+        docs/native-fc-benchmark-2026-04-16.md) show Native FC regresses
+        tool-selection accuracy on both qwen3.5:27b and qwen3.6:35b. Keep
+        the flag off unless a specific role + model pairing benchmarks
+        clean in your own data.
+        """
+        role_enabled = bool(getattr(self.role, "native_function_calling", False))
+        client_capable = bool(getattr(agent_client, "supports_native_tools", False))
+        return role_enabled and client_capable
+
+    @staticmethod
+    def _native_fc_parsed(raw_response) -> tuple[dict | None, str]:
+        """Extract an agent-loop `parsed` dict from a native-FC response.
+
+        Returns ``(parsed, response_text)`` where ``response_text`` is the
+        assistant content used for token tracking + logging, and ``parsed``
+        is one of:
+
+        - ``{"action": "<tool>", "parameters": {...}, "reason": "native_fc"}``
+          when the model emitted tool_calls (first call used; additional
+          calls are logged and ignored for parity with the ReAct loop).
+        - ``{"action": "final_answer", "answer": "<text>", "reason": "native_fc"}``
+          when the model emitted assistant content and no tool_calls.
+        - ``None`` when neither tool_calls nor content is present — caller
+          handles via the existing retry-nudge branch.
+
+        Handles both attribute-style (``raw_response.message.tool_calls``)
+        and dict-style (``raw_response["message"]["tool_calls"]``) responses
+        because different LLM client adapters (OpenAI vs Ollama vs Anthropic)
+        return slightly different shapes.
+        """
+        # Normalise the response envelope.
+        msg = getattr(raw_response, "message", None)
+        if msg is None and isinstance(raw_response, dict):
+            msg = raw_response.get("message") or {}
+        if msg is None:
+            return None, ""
+
+        def _field(obj, key, default=None):
+            if hasattr(obj, key):
+                return getattr(obj, key, default)
+            if isinstance(obj, dict):
+                return obj.get(key, default)
+            return default
+
+        content = _field(msg, "content", "") or ""
+        tool_calls = _field(msg, "tool_calls", None)
+
+        if tool_calls:
+            # Take the first call; the existing agent loop processes one tool per step.
+            tc = tool_calls[0]
+            fn = _field(tc, "function", {}) or {}
+            name = _field(fn, "name", "") or ""
+            args = _field(fn, "arguments", {})
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args) if args else {}
+                except json.JSONDecodeError:
+                    args = {}
+            if not isinstance(args, dict):
+                args = {}
+            if len(tool_calls) > 1:
+                logger.debug(
+                    f"Native FC: {len(tool_calls)} tool_calls in one response, "
+                    f"using the first ({name}); ignoring the rest"
+                )
+            parsed = {
+                "action": unsanitize_tool_name(name),
+                "parameters": args,
+                "reason": "native_fc",
+            }
+            return parsed, content
+
+        if content:
+            return {
+                "action": "final_answer",
+                "answer": content,
+                "reason": "native_fc",
+            }, content
+
+        return None, ""
+
+    async def _preselect_tools(
+        self,
+        message: str,
+        agent_client,
+        agent_model: str,
+        lang: str = "de",
+    ) -> dict | None:
+        """Pre-select relevant tools via LLM when there are many available.
+
+        Returns filtered tools dict or None (use all tools).
+        Gracefully falls back to all tools on any error.
+        """
+        tool_names = self.tool_registry.get_tool_names()
+        if len(tool_names) <= 6:
+            return None
+
+        # Build compact tool list (name + description only, no parameters)
+        tool_lines = []
+        for name in tool_names:
+            tool = self.tool_registry._tools.get(name)
+            if tool:
+                desc = getattr(tool, 'description', '') or ''
+                tool_lines.append(f"- {name}: {desc[:80]}")
+
+        tool_list = "\n".join(tool_lines)
+        preselect_prompt = prompt_manager.get(
+            "agent", "tool_preselect_prompt", lang=lang,
+            message=message, tool_list=tool_list
+        )
+        if not preselect_prompt:
+            return None
+
+        try:
+            classification_kwargs = get_classification_chat_kwargs(agent_model)
+            preselect_options = _llm_options_or_default(
+                "llm_options_tool_preselect", _DEFAULT_LLM_OPTIONS_TOOL_PRESELECT,
+            )
+            raw_response = await asyncio.wait_for(
+                agent_client.chat(
+                    model=agent_model,
+                    messages=[{"role": "user", "content": preselect_prompt}],
+                    options=preselect_options,
+                    **classification_kwargs,
+                ),
+                timeout=settings.agent_preselect_timeout,
+            )
+            response_text = extract_response_content(raw_response) or ""
+
+            # Parse JSON array from response
+            selected = json.loads(response_text)
+            if not isinstance(selected, list) or not selected:
+                logger.warning(f"Tool pre-selection returned non-list: {response_text[:100]}")
+                return None
+
+            # Re-add any structural prerequisites the LLM pruned (e.g. it picked
+            # internal.play_radio but dropped mcp.radio.search_stations, which it
+            # needs to resolve the station_id). Filtered against the registry below.
+            selected = _with_required_companions(selected)
+
+            # Filter to valid tool names
+            filtered = {
+                name: self.tool_registry._tools[name]
+                for name in selected
+                if name in self.tool_registry._tools
+            }
+
+            if not filtered:
+                logger.warning("Tool pre-selection matched 0 valid tools — using all")
+                return None
+
+            logger.info(
+                f"Tool pre-selection: {len(filtered)}/{len(tool_names)} tools "
+                f"selected for: '{message[:60]}'"
+            )
+            return filtered
+
+        except (asyncio.TimeoutError, json.JSONDecodeError, Exception) as e:
+            logger.warning(f"Tool pre-selection failed (using all tools): {e}")
+            return None
+
+    async def _enforce_token_budget(
+        self,
+        prompt: str,
+        context: AgentContext,
+        message: str,
+        conversation_history: list[dict] | None,
+        memory_context: str,
+        document_context: str,
+        lang: str,
+        **build_kwargs,
+    ) -> tuple[str, str, str, list[dict] | None]:
+        """Enforce token budget via progressive prompt reduction.
+
+        Returns (prompt, memory_context, document_context, conversation_history)
+        — possibly reduced to fit within budget.
+        """
+        from utils.token_counter import token_counter
+
+        max_tokens = settings.ollama_num_ctx
+        reserved = settings.agent_default_num_predict
+        threshold = settings.agent_budget_threshold
+
+        prompt_tokens = token_counter.count(prompt)
+        utilization = (prompt_tokens + reserved) / max_tokens
+        passes_run: list[str] = []
+
+        # Canonical entry-log line. Stable format consumed by Reva's
+        # `test_token_budget_logged` E2E assertion and any future grafana
+        # log-based dashboard. Subsequent "Budget pass N (...)" lines remain
+        # for per-reduction observability. `:.1%` retains one decimal so a
+        # 0.8% load doesn't truncate to a misleading `(0%)`.
+        logger.info(
+            f"Token budget: {prompt_tokens + reserved}/{max_tokens} ({utilization:.1%})"
+        )
+
+        try:
+            if utilization <= threshold:
+                return prompt, memory_context, document_context, conversation_history
+
+            logger.warning(
+                f"Token budget over threshold: {utilization:.0%} "
+                f"({prompt_tokens} tokens + {reserved} reserved / {max_tokens} max)"
+            )
+            from utils.metrics import record_budget_reduction
+
+            # Pass 0: Adaptive tool result budgeting via _serialize_for_prompt
+            tool_result_steps = [
+                s for s in context.steps if s.step_type == "tool_result" and (s.data is not None or s.content)
+            ]
+            if tool_result_steps:
+                context.tool_result_budget_chars = 1  # minimal — just get the skeleton
+                prompt = await self._build_agent_prompt(
+                    message, context, conversation_history,
+                    memory_context=memory_context, document_context=document_context,
+                    lang=lang, **build_kwargs,
+                )
+                skeleton_tokens = token_counter.count(prompt)
+                token_headroom = max(0, int(max_tokens * threshold) - reserved - skeleton_tokens)
+                total_chars_budget = int(token_headroom * 3.5)
+                n_results = len(tool_result_steps)
+                per_result_chars = max(200, total_chars_budget // max(1, n_results))
+                context.tool_result_budget_chars = per_result_chars
+                prompt = await self._build_agent_prompt(
+                    message, context, conversation_history,
+                    memory_context=memory_context, document_context=document_context,
+                    lang=lang, **build_kwargs,
+                )
+                prompt_tokens = token_counter.count(prompt)
+                utilization = (prompt_tokens + reserved) / max_tokens
+                record_budget_reduction("adaptive_tool_budget")
+                passes_run.append("adaptive_tool_budget")
+                logger.info(
+                    f"Budget pass 0 (adaptive tool budget): {utilization:.0%} "
+                    f"({per_result_chars} chars/result x {n_results} results)"
+                )
+                if utilization <= threshold:
+                    return prompt, memory_context, document_context, conversation_history
+            context.tool_result_budget_chars = 0  # reset for fallback passes
+
+            # Pass 1: Halve conversation history
+            if conversation_history and len(conversation_history) > 3:
+                conversation_history = conversation_history[-3:]
+                prompt = await self._build_agent_prompt(
+                    message, context, conversation_history,
+                    memory_context=memory_context,
+                    document_context=document_context,
+                    lang=lang, **build_kwargs,
+                )
+                prompt_tokens = token_counter.count(prompt)
+                utilization = (prompt_tokens + reserved) / max_tokens
+                record_budget_reduction("halve_history")
+                passes_run.append("halve_history")
+                logger.info(f"Budget pass 1 (halve history): {utilization:.0%}")
+                if utilization <= threshold:
+                    return prompt, memory_context, document_context, conversation_history
+
+            # Pass 2: Drop memory context
+            if memory_context:
+                prompt = await self._build_agent_prompt(
+                    message, context, conversation_history,
+                    memory_context="",
+                    document_context=document_context,
+                    lang=lang, **build_kwargs,
+                )
+                prompt_tokens = token_counter.count(prompt)
+                utilization = (prompt_tokens + reserved) / max_tokens
+                record_budget_reduction("drop_memory")
+                passes_run.append("drop_memory")
+                logger.info(f"Budget pass 2 (drop memory): {utilization:.0%}")
+                if utilization <= threshold:
+                    return prompt, "", document_context, conversation_history
+
+            # Pass 3: Drop document context
+            if document_context:
+                prompt = await self._build_agent_prompt(
+                    message, context, conversation_history,
+                    memory_context="",
+                    document_context="",
+                    lang=lang, **build_kwargs,
+                )
+                prompt_tokens = token_counter.count(prompt)
+                utilization = (prompt_tokens + reserved) / max_tokens
+                record_budget_reduction("drop_documents")
+                passes_run.append("drop_documents")
+                logger.info(f"Budget pass 3 (drop documents): {utilization:.0%}")
+                if utilization <= threshold:
+                    return prompt, "", "", conversation_history
+
+            # Pass 4: Truncate history results
+            context.truncate_history_results(max_chars=500)
+            prompt = await self._build_agent_prompt(
+                message, context, conversation_history,
+                memory_context="",
+                document_context="",
+                lang=lang, **build_kwargs,
+            )
+            prompt_tokens = token_counter.count(prompt)
+            utilization = (prompt_tokens + reserved) / max_tokens
+            record_budget_reduction("truncate_results")
+            passes_run.append("truncate_results")
+            logger.info(f"Budget pass 4 (truncate results): {utilization:.0%}")
+            return prompt, "", "", conversation_history
+        finally:
+            # Expose final budget state to plugins via ContextVar.
+            # Fires even on early return (happy path, no reduction needed) so
+            # callers always see a value after _enforce_token_budget ran.
+            token_budget_info.set({
+                "utilization": round(utilization, 4),
+                "truncated": bool(passes_run),
+                "passes": list(passes_run),
+            })
+
+    async def _build_agent_prompt(
+        self,
+        message: str,
+        context: AgentContext,
+        conversation_history: list[dict] | None = None,
+        room_context: dict | None = None,
+        lang: str = "de",
+        memory_context: str = "",
+        document_context: str = "",
+        personality_context: str = "",
+        time_context: str = "",
+        context_vars_text: str = "",
+        summary_text: str = "",
+        user_id: int | None = None,
+    ) -> str:
+        """Build the prompt for the Agent LLM call."""
+        tools_prompt = self.tool_registry.build_tools_prompt(
+            tools=self._preselected_tools
+        )
+        history_prompt = context.build_history_prompt(lang=lang)
+
+        # Build room context string for the prompt
+        room_context_str = ""
+        if room_context and room_context.get("room_name"):
+            room_context_str = prompt_manager.get(
+                "agent", "room_context_template", lang=lang,
+                room_name=room_context["room_name"]
+            )
+
+        # Conversation context prefix: context vars + summary before raw history.
+        # #686: both are DERIVED from earlier (possibly-injected) tool/document
+        # content — context vars are harvested from tool results, the summary is
+        # LLM-generated over prior turns — and re-enter the prompt here on later
+        # turns, so neutralize their delimiters at this re-injection chokepoint.
+        conv_prefix = ""
+        if context_vars_text:
+            conv_prefix += f"## Conversation Context\n{neutralize_delimiters(context_vars_text)}\n\n"
+        if summary_text:
+            conv_prefix += f"## Earlier in this conversation\n{neutralize_delimiters(summary_text)}\n\n"
+
+        # With 32k context, include conversation history for follow-up references
+        # like "Schick die gleiche Rechnung nochmal" or "Und wie ist es morgen?"
+        conv_context = ""
+        if conversation_history:
+            n = settings.agent_conv_context_messages
+            recent = conversation_history[-n:]
+            # Never split tool call / tool result pairs — if the first message
+            # is a tool result, include the preceding tool call too.
+            if (recent
+                    and recent[0].get("role") == "tool"
+                    and len(conversation_history) > n):
+                recent = conversation_history[-(n + 1):]
+            history_lines = []
+            for msg in recent:
+                role = "User" if msg.get("role") == "user" else "Assistant"
+                # #686: prior-turn content can echo injected document/tool text
+                # (the exact structural-breakout the fix targets) and re-enters
+                # the prompt here via the multi-turn history — neutralize it.
+                content = neutralize_delimiters(
+                    _compress_history_message(msg.get("content", ""))
+                )
+                # Mark assistant turns where the tool action failed. Without
+                # this marker the LLM has no way to tell a transient past
+                # failure (config bug, network blip) from the current state
+                # and tends to short-circuit to final_answer on retry. The
+                # marker is explicit so the conv_context_template hint can
+                # instruct the LLM to disregard it as current evidence.
+                if (msg.get("role") == "assistant"
+                        and (msg.get("metadata") or {}).get("action_success") is False):
+                    content = f"[VORHERIGE_FEHLGESCHLAGENE_AKTION] {content}"
+                history_lines.append(f"  {role}: {content}")
+            conv_context = prompt_manager.get(
+                "agent", "conv_context_template", lang=lang,
+                history_lines="\n".join(history_lines)
+            )
+
+        # Prepend context vars and summary before raw history
+        if conv_prefix:
+            conv_context = conv_prefix + conv_context
+
+        # Determine step directive based on whether we have history
+        if context.steps:
+            step_directive = prompt_manager.get("agent", "step_directive_next", lang=lang)
+        else:
+            step_directive = prompt_manager.get("agent", "step_directive_first", lang=lang)
+
+        # Load tool corrections from semantic feedback
+        tool_corrections = ""
+        try:
+            from services.database import AsyncSessionLocal
+            from services.intent_feedback_service import IntentFeedbackService
+            async with AsyncSessionLocal() as feedback_db:
+                service = IntentFeedbackService(feedback_db)
+                similar = await service.find_similar_corrections(
+                    message, feedback_type="agent_tool"
+                )
+                if similar:
+                    tool_corrections = service.format_agent_corrections(similar, lang=lang)
+                    logger.info(f"📝 {len(similar)} tool correction(s) injected into agent prompt")
+        except Exception as e:
+            logger.warning(f"⚠️ Agent tool correction lookup failed: {e}")
+
+        # Load tool-health warnings (self-learning Phase 3). Per-user
+        # rolling outcome counters; warns the LLM about tools currently
+        # failing for this asker. Cheap: a single indexed SELECT — but
+        # cached on AgentContext for the turn because _build_agent_prompt
+        # is called once per ReAct iteration AND up to 5 times more in
+        # _enforce_token_budget reduction passes; without the cache the
+        # same DB query runs 8-15x per user message.
+        if context._tool_health_cache is not None:
+            tool_health_warnings = context._tool_health_cache
+        else:
+            tool_health_warnings = ""
+            if (settings.tool_health_tracking_enabled
+                    and settings.tool_health_warn_enabled
+                    and user_id is not None):
+                try:
+                    from services.database import AsyncSessionLocal
+                    from services.tool_outcome_service import ToolOutcomeService
+                    # _preselected_tools is a {name: tool_obj} dict (possibly
+                    # empty when preselection ran but matched zero candidates)
+                    # or None (no preselection). Distinguish:
+                    #   - dict, non-empty → filter to those names
+                    #   - dict, empty     → filter to [] (no warnings at all;
+                    #                        warning about a non-candidate is
+                    #                        pure prompt-token noise)
+                    #   - None            → no filter (warn across all stats)
+                    if isinstance(self._preselected_tools, dict):
+                        candidate_arg: list[str] | None = list(
+                            self._preselected_tools.keys()
+                        )
+                    else:
+                        candidate_arg = None
+                    async with AsyncSessionLocal() as th_db:
+                        th_svc = ToolOutcomeService(th_db)
+                        th_warnings = await th_svc.get_health_warnings(
+                            user_id=user_id, candidate_tools=candidate_arg,
+                        )
+                        if th_warnings:
+                            tool_health_warnings = th_svc.format_for_prompt(
+                                th_warnings, lang=lang,
+                            )
+                            logger.info(
+                                f"🔧 {len(th_warnings)} tool-health warning(s) "
+                                f"injected into agent prompt"
+                            )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"⚠️ Tool-health warning lookup failed: {e}")
+            context._tool_health_cache = tool_health_warnings
+
+        # Load procedural skills (self-learning Phase 1). Cached on
+        # AgentContext for the turn — see _tool_health_cache rationale.
+        # find_similar issues an Ollama embedding call (50-200ms) plus a
+        # pgvector cosine SELECT; without the cache that fires 8-15x for
+        # the SAME invariant (message, user_id) across budget-reduction
+        # passes and ReAct iterations.
+        if context._learned_skills_cache is not None:
+            learned_skills = context._learned_skills_cache
+        else:
+            learned_skills = ""
+            if settings.skills_enabled and settings.skill_inject_enabled:
+                try:
+                    from services.database import AsyncSessionLocal
+                    from services.skill_service import SkillService
+                    async with AsyncSessionLocal() as skill_db:
+                        skill_svc = SkillService(skill_db)
+                        matches = await skill_svc.find_similar(
+                            message, asker_id=user_id
+                        )
+                        if matches:
+                            learned_skills = skill_svc.format_for_prompt(matches, lang=lang)
+                            # Stash IDs on the context so the post-turn task
+                            # can bump success/failure counts. extend-dedupe
+                            # against any prior turn-state (defensive — the
+                            # cache means we only land here once now, but a
+                            # caller bypassing the cache stays correct).
+                            new_ids = [m["id"] for m in matches]
+                            seen = set(context.injected_skill_ids)
+                            for sid in new_ids:
+                                if sid not in seen:
+                                    context.injected_skill_ids.append(sid)
+                                    seen.add(sid)
+                            logger.info(
+                                f"🧠 {len(matches)} procedural skill(s) injected "
+                                f"into agent prompt"
+                            )
+                except Exception as e:
+                    logger.warning(f"⚠️ Skill injection lookup failed: {e}")
+            context._learned_skills_cache = learned_skills
+
+        # Pre-render the three self-learning blocks into one placeholder
+        # — the YAML templates used to repeat the {tool_corrections} +
+        # {tool_health_warnings} + {learned_skills} triplet in every
+        # variant (14 sites). Joining only the non-empty blocks keeps
+        # empty sub-features from leaving stray blank lines in the
+        # rendered prompt.
+        self_learning_blocks = "\n\n".join(
+            b for b in (tool_corrections, tool_health_warnings, learned_skills) if b
+        )
+
+        # Build prompt from externalized template (role-specific or default).
+        # #686: the user message fills the <user_message> DATA frame; neutralize
+        # it so a crafted message can't close </user_message> and forge a
+        # <tool_result> the model would treat as prior tool output (a real
+        # escalation vector when a low-privilege household voice is the author).
+        safe_message = neutralize_delimiters(message)
+        prompt = prompt_manager.get(
+            "agent", self._prompt_key, lang=lang,
+            message=safe_message,
+            room_context=room_context_str,
+            conv_context=conv_context,
+            memory_context=memory_context,
+            document_context=document_context,
+            personality_context=personality_context,
+            time_context=time_context,
+            tools_prompt=tools_prompt,
+            self_learning_blocks=self_learning_blocks,
+            history_prompt=history_prompt,
+            step_directive=step_directive
+        )
+
+        # If role-specific prompt not found, fall back to default agent_prompt
+        if not prompt and self._prompt_key != "agent_prompt":
+            logger.debug(f"Prompt key '{self._prompt_key}' not found, falling back to 'agent_prompt'")
+            prompt = prompt_manager.get(
+                "agent", "agent_prompt", lang=lang,
+                message=safe_message,
+                room_context=room_context_str,
+                conv_context=conv_context,
+                memory_context=memory_context,
+                document_context=document_context,
+                personality_context=personality_context,
+                time_context=time_context,
+                tools_prompt=tools_prompt,
+                self_learning_blocks=self_learning_blocks,
+                history_prompt=history_prompt,
+                step_directive=step_directive
+            )
+
+        return prompt
+
+    async def run(
+        self,
+        message: str,
+        ollama: "OllamaService",
+        executor: "ActionExecutor",
+        conversation_history: list[dict] | None = None,
+        room_context: dict | None = None,
+        lang: str | None = None,
+        memory_context: str = "",
+        document_context: str = "",
+        personality_context: str = "",
+        time_context: str = "",
+        user_permissions: list[str] | None = None,
+        user_id: int | None = None,
+        context_vars_text: str = "",
+        summary_text: str = "",
+        progress_sink=None,
+        session_id: str | None = None,
+    ) -> AsyncGenerator[AgentStep, None]:
+        """Thin wrapper around _run_impl.
+
+        Resets plugin-observable ContextVars at the start of each request and
+        publishes the final per-request token usage via `token_usage_info`
+        after the loop finishes — whether by normal completion, early return,
+        or error. See module-level docstring on the ContextVars for the
+        expected payload shape.
+
+        Why the split into run() + _run_impl()?
+        The agent loop has many early-return paths (timeouts, circuit-breaker
+        trips, infinite-loop aborts, LLM failures). Publishing token_usage_info
+        on all of them requires a try/finally that sees the AgentContext. The
+        wrapper owns context creation so the `finally` can read
+        context.get_token_usage() regardless of where _run_impl returns.
+        Do not merge these back into a single method — it would require
+        wrapping ~500 lines of loop body in try/finally indentation.
+        """
+        # Reset per-request state so values never leak between requests.
+        token_budget_info.set(None)
+        token_usage_info.set(None)
+
+        context = AgentContext(original_message=message)
+        try:
+            async for step in self._run_impl(
+                context,
+                message=message,
+                ollama=ollama,
+                executor=executor,
+                conversation_history=conversation_history,
+                room_context=room_context,
+                lang=lang,
+                memory_context=memory_context,
+                document_context=document_context,
+                personality_context=personality_context,
+                time_context=time_context,
+                user_permissions=user_permissions,
+                user_id=user_id,
+                context_vars_text=context_vars_text,
+                summary_text=summary_text,
+                progress_sink=progress_sink,
+            ):
+                # _run_impl records tool_call/tool_result/error into
+                # context.steps but yields the terminal final_answer WITHOUT
+                # recording it (it `return`s straight after the yield). The
+                # post-turn bookkeeping classifies the turn from context.steps,
+                # so a missing final_answer makes EVERY turn read as ABORT:
+                # the trajectory is dropped (default capture-set excludes
+                # abort) and turn_success is forced False (no skill auto-
+                # extraction; injected skills mis-recorded as failures).
+                # Record the terminal step here, at the single point every
+                # final_answer streams through, rather than at each of the
+                # ~10 yield sites inside _run_impl.
+                if step.step_type == "final_answer":
+                    context.steps.append(step)
+                yield step
+        finally:
+            # Publish real token counts from the AgentContext — fires on every
+            # exit path including timeouts, circuit-breaker trips, and
+            # infinite-loop aborts.
+            token_usage_info.set(context.get_token_usage())
+
+            # Self-learning post-turn bookkeeping. Scheduled as a
+            # fire-and-forget background task so the response path returns
+            # without waiting for the LLM extract call. The task is added
+            # to _skill_background_tasks to keep a strong reference —
+            # bare create_task() returns a Task that the event loop only
+            # weak-refs, which CPython is free to GC before the
+            # multi-second SkillExtractor LLM call completes. The
+            # add_done_callback discards the ref once the task finishes.
+            #
+            # Spawn whenever ANY of the self-learning sub-features is on
+            # (skills, trajectory, tool-health). The helper itself gates
+            # the four sub-branches independently — without this, an
+            # operator who enables only TRAJECTORY_CAPTURE_ENABLED but
+            # leaves SKILLS_ENABLED=false would silently produce zero
+            # writes (the post-turn task never ran).
+            #
+            # When user_id is None (anonymous/single-user-no-id path) we
+            # STILL spawn the task for any seed skills that were injected
+            # — only the per-user write branches (tool-outcome, skill
+            # auto-extraction) require a real owner; the helper gates
+            # those internally.
+            should_dispatch = (
+                settings.skills_enabled
+                or settings.trajectory_capture_enabled
+                or settings.tool_health_tracking_enabled
+            )
+            if should_dispatch:
+                # Snapshot the candidate tool list so the trajectory row
+                # captures what the agent actually had access to this turn.
+                # Falls back to the full registry when no preselection ran.
+                tools_available_snapshot: list[str] = []
+                try:
+                    if isinstance(self._preselected_tools, dict):
+                        tools_available_snapshot = list(self._preselected_tools.keys())
+                    else:
+                        tools_available_snapshot = list(
+                            self.tool_registry.get_tool_names()
+                        )
+                except Exception:  # noqa: BLE001 — never block the post-turn task
+                    tools_available_snapshot = []
+                try:
+                    _spawn_skill_task(_post_turn_skill_bookkeeping(
+                        steps=list(context.steps),
+                        injected_skill_ids=list(context.injected_skill_ids),
+                        user_id=user_id,
+                        user_message=message,
+                        lang=lang or "de",
+                        tools_available=tools_available_snapshot,
+                        session_id=session_id,
+                    ))
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"⚠️ Failed to schedule post-turn skill task: {e}")
+
+    async def _run_impl(
+        self,
+        context: AgentContext,
+        *,
+        message: str,
+        ollama: "OllamaService",
+        executor: "ActionExecutor",
+        conversation_history: list[dict] | None = None,
+        room_context: dict | None = None,
+        lang: str | None = None,
+        memory_context: str = "",
+        document_context: str = "",
+        personality_context: str = "",
+        time_context: str = "",
+        user_permissions: list[str] | None = None,
+        user_id: int | None = None,
+        context_vars_text: str = "",
+        summary_text: str = "",
+        progress_sink=None,
+    ) -> AsyncGenerator[AgentStep, None]:
+        """
+        Run the Agent Loop. Yields AgentStep objects for real-time feedback.
+
+        Args:
+            context: AgentContext created by the outer `run()` wrapper so the
+                wrapper can read final token usage even on early returns.
+            message: The user's original message
+            ollama: OllamaService instance for LLM calls
+            executor: ActionExecutor for executing tool calls
+            conversation_history: Optional conversation history
+            room_context: Optional room context for HA entity resolution
+            lang: Language for prompts and responses (de/en). None = default_lang
+            memory_context: Formatted memory section for the agent prompt
+            document_context: Formatted document section for the agent prompt
+            personality_context: Formatted personality section for the agent prompt
+            time_context: Formatted time-of-day section for the agent prompt
+            user_permissions: User's permission strings for MCP access control.
+                None means no auth / allow all (backwards-compatible).
+            user_id: Authenticated user ID for per-user tool filtering.
+        """
+        # Use ollama's default language if not specified
+        lang = lang or ollama.default_lang
+
+        start_time = time.monotonic()
+
+        # Per-role model/URL override > global agent settings > default.
+        # When the agent tier rides an OpenAI-compat endpoint, the last-resort
+        # default must be that endpoint's model — falling back to the local
+        # Ollama model name sends e.g. "llama3.2:3b" to an external API that
+        # validates model IDs (400). Affects roles without a model override
+        # (notably the built-in `general` fallback role).
+        role_model = self.role.model if self.role else None
+        role_url = self.role.ollama_url if self.role else None
+        if use_openai_for_tier("agent"):
+            agent_model = role_model or settings.agent_model or settings.llm_openai_model
+        else:
+            agent_model = role_model or settings.agent_model or settings.ollama_model
+
+        # Use separate Ollama instance for agent if configured
+        agent_client, resolved_url = get_agent_client(role_url, settings.agent_ollama_url)
+        role_label = self.role.name if self.role else "default"
+        logger.info(f"🤖 Agent [{role_label}] using Ollama: {resolved_url} / {agent_model}")
+
+        # Pre-select tools if many available (>6), otherwise use all
+        total_tools = len(self.tool_registry.get_tool_names())
+        if total_tools > 6:
+            self._preselected_tools = await self._preselect_tools(
+                message, agent_client, agent_model, lang
+            )
+            if self._preselected_tools:
+                total_tools = len(self._preselected_tools)
+
+        # Step 0: Thinking
+        yield AgentStep(
+            step_number=0,
+            step_type="thinking",
+            content=prompt_manager.get("agent", "thinking_message", lang=lang),
+        )
+
+        # Get LLM options from config (YAML wins; module-level constants are
+        # the fallback if a key is missing from prompts/agent.yaml).
+        llm_options = _llm_options_or_default("llm_options", _DEFAULT_LLM_OPTIONS)
+        llm_options_retry = _llm_options_or_default("llm_options_retry", _DEFAULT_LLM_OPTIONS_RETRY)
+        json_system_message = prompt_manager.get("agent", "json_system_message", lang=lang)
+        # Let a plugin (e.g. an edition's role-specific prompts) prepend a role
+        # system prompt. Computed once — reused at every LLM call site below.
+        json_system_message = await _apply_agent_system_prompt_hook(
+            json_system_message, getattr(self, "_role", None), lang
+        )
+
+        # Native function calling — opt-in per role AND requires the agent client
+        # to advertise `supports_native_tools`. Default path stays on ReAct.
+        use_native_fc = self._should_use_native_fc(agent_client)
+        native_fc_tools: list[dict] | None = None
+        if use_native_fc:
+            native_fc_tools = self.tool_registry.build_tools_schema(
+                self._preselected_tools
+            )
+            logger.info(
+                f"🔧 Native function calling ON for role '{getattr(self.role, 'name', '?')}' "
+                f"({len(native_fc_tools)} tools in schema)"
+            )
+
+        for step_num in range(1, self.max_steps + 1):
+            # Check total timeout
+            elapsed = time.monotonic() - start_time
+            if elapsed > self.total_timeout:
+                logger.warning(f"⏰ Agent total timeout after {elapsed:.1f}s at step {step_num}")
+                summary_step = await self._build_summary_answer(context, step_num, message, ollama, agent_model, lang=lang, agent_client=agent_client)
+                yield summary_step
+                return
+
+            # Build prompt and enforce token budget. user_id threads through
+            # to _build_agent_prompt for the self-learning prompt blocks
+            # (tool-health warnings, procedural skill injection) and to
+            # _enforce_token_budget which re-invokes _build_agent_prompt up
+            # to 5 times during reduction passes.
+            prompt = await self._build_agent_prompt(message, context, conversation_history, room_context=room_context, lang=lang, memory_context=memory_context, document_context=document_context, personality_context=personality_context, time_context=time_context, context_vars_text=context_vars_text, summary_text=summary_text, user_id=user_id)
+            prompt, memory_context, document_context, conversation_history = await self._enforce_token_budget(
+                prompt, context, message, conversation_history,
+                memory_context=memory_context, document_context=document_context, lang=lang,
+                room_context=room_context, personality_context=personality_context,
+                time_context=time_context,
+                context_vars_text=context_vars_text, summary_text=summary_text,
+                user_id=user_id,
+            )
+            logger.info(f"🤖 Agent step {step_num} prompt ({len(prompt)} chars, {total_tools} tools)")
+
+            # Check circuit breaker before LLM call
+            if not await agent_circuit_breaker.allow_request():
+                logger.warning(f"🔴 Agent circuit breaker OPEN — skipping LLM call at step {step_num}")
+                yield AgentStep(
+                    step_number=step_num,
+                    step_type="error",
+                    content=prompt_manager.get("agent", "error_circuit_open", lang=lang),
+                )
+                summary_step = await self._build_summary_answer(context, step_num, message, ollama, agent_model, lang=lang, agent_client=agent_client)
+                yield summary_step
+                return
+
+            # Call LLM with per-step timeout
+            try:
+                classification_kwargs = get_classification_chat_kwargs(agent_model)
+                chat_kwargs: dict = dict(classification_kwargs)
+                if use_native_fc and native_fc_tools:
+                    chat_kwargs["tools"] = native_fc_tools
+                raw_response = await asyncio.wait_for(
+                    agent_client.chat(
+                        model=agent_model,
+                        messages=[
+                            {"role": "system", "content": json_system_message},
+                            {"role": "user", "content": prompt},
+                        ],
+                        options=llm_options,
+                        **chat_kwargs,
+                    ),
+                    timeout=self.step_timeout,
+                )
+                if use_native_fc:
+                    # Response carries tool_calls or content; parse to the
+                    # same {action, parameters, reason} shape the rest of
+                    # the loop consumes.
+                    _fc_parsed, response_text = self._native_fc_parsed(raw_response)
+                else:
+                    _fc_parsed = None
+                    response_text = extract_response_content(raw_response) or ""
+                await agent_circuit_breaker.record_success()
+
+                # Track token usage
+                context.track_tokens(prompt, response_text)
+                logger.info(f"🤖 Agent step {step_num} LLM response ({len(response_text)} chars): {response_text[:500]}")
+            except TimeoutError:
+                await agent_circuit_breaker.record_failure()
+                logger.warning(f"⏰ Agent step {step_num} timed out after {self.step_timeout}s")
+                yield AgentStep(
+                    step_number=step_num,
+                    step_type="error",
+                    content=prompt_manager.get("agent", "error_timeout", lang=lang, step=step_num),
+                )
+                summary_step = await self._build_summary_answer(context, step_num, message, ollama, agent_model, lang=lang, agent_client=agent_client)
+                yield summary_step
+                return
+            except Exception as e:
+                await agent_circuit_breaker.record_failure()
+                logger.error(f"❌ Agent LLM call failed at step {step_num}: {e}")
+                yield AgentStep(
+                    step_number=step_num,
+                    step_type="error",
+                    content=prompt_manager.get("agent", "error_llm_failed", lang=lang, error=str(e)),
+                )
+                yield self._build_fallback_answer(context, step_num, str(e), lang=lang)
+                return
+
+            # Parse the response. Native FC path returns `parsed` directly
+            # from structured tool_calls; ReAct path extracts JSON from the
+            # text content.
+            if use_native_fc:
+                parsed = _fc_parsed
+            else:
+                parsed = _parse_agent_json(response_text)
+
+            # Treat JSON without "action" field as malformed (LLM output just parameters)
+            if parsed and "action" not in parsed:
+                logger.info(f"🔄 Agent step {step_num}: JSON missing 'action' field, treating as empty for retry")
+                parsed = None
+                response_text = ""
+
+            # Retry once on empty response with a nudge prompt
+            if not parsed and not response_text.strip():
+                logger.info(f"🔄 Agent step {step_num}: Empty LLM response, retrying with nudge...")
+                retry_nudge = prompt_manager.get("agent", "retry_nudge", lang=lang)
+                nudge = prompt + retry_nudge
+                try:
+                    retry_kwargs: dict = dict(classification_kwargs)
+                    if use_native_fc and native_fc_tools:
+                        retry_kwargs["tools"] = native_fc_tools
+                    retry_response = await asyncio.wait_for(
+                        agent_client.chat(
+                            model=agent_model,
+                            messages=[
+                                {"role": "system", "content": json_system_message},
+                                {"role": "user", "content": nudge},
+                            ],
+                            options=llm_options_retry,
+                            **retry_kwargs,
+                        ),
+                        timeout=self.step_timeout,
+                    )
+                    if use_native_fc:
+                        parsed, response_text = self._native_fc_parsed(retry_response)
+                    else:
+                        response_text = extract_response_content(retry_response) or ""
+                        parsed = _parse_agent_json(response_text)
+                    context.track_tokens(nudge, response_text)
+                    logger.info(f"🔄 Agent step {step_num} retry ({len(response_text)} chars): {response_text[:200]}")
+                except Exception as e:
+                    logger.warning(f"🔄 Agent step {step_num} retry failed: {e}")
+
+            # Try to recover truncated send_email calls (LLM pasted base64 content)
+            if not parsed and "send_email" in response_text and context.blob_store:
+                parsed = _recover_send_email(response_text, context)
+
+            if not parsed:
+                logger.warning(f"⚠️ Agent step {step_num}: JSON parse failed (len={len(response_text)}): {response_text[:500]}")
+                # If we have collected tool results, summarize them via LLM
+                has_results = any(s.step_type == "tool_result" and s.success for s in context.steps)
+                if has_results:
+                    logger.info(f"📝 Agent step {step_num}: Summarizing collected results via LLM...")
+                    summary_step = await self._build_summary_answer(context, step_num, message, ollama, agent_model, lang=lang, agent_client=agent_client)
+                    yield summary_step
+                elif response_text.strip():
+                    # No tool results but LLM gave some text — use it as answer
+                    # Guard: don't leak truncated/malformed JSON as user-facing text
+                    raw = response_text.strip()
+                    if raw.startswith("{") or raw.startswith("["):
+                        logger.warning(f"⚠️ Agent step {step_num}: Suppressing malformed JSON from response")
+                        yield AgentStep(
+                            step_number=step_num,
+                            step_type="final_answer",
+                            content=prompt_manager.get("agent", "error_incomplete", lang=lang),
+                            reason="Malformed JSON suppressed",
+                        )
+                    else:
+                        reason_text = "JSON parsing failed, using raw response" if lang == "en" else "JSON-Parsing fehlgeschlagen, Rohantwort verwendet"
+                        yield AgentStep(
+                            step_number=step_num,
+                            step_type="final_answer",
+                            content=raw,
+                            reason=reason_text,
+                        )
+                else:
+                    reason_text = "Empty LLM response" if lang == "en" else "Leere LLM-Antwort"
+                    yield AgentStep(
+                        step_number=step_num,
+                        step_type="final_answer",
+                        content=prompt_manager.get("agent", "error_incomplete", lang=lang),
+                        reason=reason_text,
+                    )
+                return
+
+            # ==================================================================
+            # PARALLEL TOOL EXECUTION (multi-action in single step)
+            # ==================================================================
+            if settings.agent_parallel_tools and "actions" in parsed and isinstance(parsed.get("actions"), list):
+                actions_list = parsed["actions"]
+                parallel_reason = parsed.get("reason", "")
+                valid_actions = []
+                for act in actions_list:
+                    if not isinstance(act, dict) or "action" not in act:
+                        continue
+                    resolved_name = self.tool_registry.resolve_tool_name(act["action"])
+                    if resolved_name:
+                        act["action"] = resolved_name
+                        valid_actions.append(act)
+                    else:
+                        logger.warning(f"⚠️ Agent step {step_num}: Skipping invalid parallel tool '{act.get('action')}'")
+
+                if valid_actions:
+                    logger.info(f"⚡ Agent step {step_num}: Parallel execution of {len(valid_actions)} tools: {[a['action'] for a in valid_actions]}")
+
+                    # Yield tool_call for each action
+                    for act in valid_actions:
+                        call_step = AgentStep(
+                            step_number=step_num,
+                            step_type="tool_call",
+                            tool=act["action"],
+                            parameters=act.get("parameters", {}),
+                            reason=parallel_reason,
+                        )
+                        context.steps.append(call_step)
+                        yield call_step
+
+                    # Execute all tools in parallel
+                    async def _exec_parallel(act_data):
+                        intent_data = {
+                            "intent": act_data["action"],
+                            "parameters": act_data.get("parameters", {}),
+                            "confidence": 1.0,
+                        }
+                        return await executor.execute(
+                            intent_data,
+                            user_permissions=user_permissions,
+                            user_id=user_id,
+                            progress_sink=progress_sink,
+                        )
+
+                    exec_results = await asyncio.gather(
+                        *[_exec_parallel(a) for a in valid_actions],
+                        return_exceptions=True,
+                    )
+
+                    # Yield results and add to context
+                    no_result = "No result" if lang == "en" else "Kein Ergebnis"
+                    # An action_required tool (e.g. paperless confirm) returns a
+                    # preview the user MUST see verbatim. The single-tool
+                    # short-circuit below never runs in the parallel path, so
+                    # capture it here and relay it instead of letting the LLM
+                    # summarise (which drops the per-field choices).
+                    parallel_preview: tuple[str, Any] | None = None
+                    parallel_confirm_data: dict | None = None
+                    for act, res in zip(valid_actions, exec_results):
+                        if isinstance(res, Exception):
+                            logger.error(f"❌ Parallel tool '{act['action']}' failed: {res}")
+                            res = {"success": False, "message": str(res), "action_taken": False}
+
+                        from services.mcp_compact import compact_mcp_result as _compact
+                        res = _compact(act["action"], res)
+
+                        # Run plugin hooks (same as sequential path)
+                        from utils.hooks import run_hooks as _run_hooks_p
+                        _hook_res = await _run_hooks_p(
+                            "compact_mcp_result", tool=act["action"], result=res,
+                            parameters=act.get("parameters", {}), executor=executor,
+                        )
+                        if _hook_res:
+                            res = _hook_res[0]
+
+                        result_msg = _truncate(
+                            res.get("message", no_result),
+                            max_length=settings.agent_response_truncation,
+                        )
+                        result_step = AgentStep(
+                            step_number=step_num,
+                            step_type="tool_result",
+                            content=result_msg,
+                            tool=act["action"],
+                            success=res.get("success", False),
+                            data=res.get("data"),
+                        )
+                        context.steps.append(result_step)
+                        context.tool_results.append(res)
+                        yield result_step
+
+                        _rd = res.get("data")
+                        if (
+                            parallel_preview is None
+                            and isinstance(_rd, dict)
+                            and _rd.get("action_required")
+                        ):
+                            parallel_preview = (
+                                res.get("message") or "", _rd["action_required"],
+                            )
+                            parallel_confirm_data = _rd
+
+                    # Relay an action_required preview verbatim + stop the loop
+                    # (mirrors the single-tool short-circuit below).
+                    if parallel_preview is not None and parallel_preview[0]:
+                        yield AgentStep(
+                            step_number=step_num,
+                            step_type="final_answer",
+                            content=parallel_preview[0],
+                            reason=(
+                                "Relaying tool preview verbatim — "
+                                f"action_required={parallel_preview[1]}"
+                            ),
+                        )
+                        # Interactive confirm card (see single-tool path).
+                        if (
+                            isinstance(parallel_confirm_data, dict)
+                            and parallel_confirm_data.get("action_required") == "paperless_confirm"
+                            and parallel_confirm_data.get("confirm")
+                        ):
+                            yield AgentStep(
+                                step_number=step_num,
+                                step_type="paperless_confirm",
+                                data=parallel_confirm_data,
+                            )
+                        return
+
+                    continue  # Next iteration of ReAct loop
+
+            # ==================================================================
+            # SINGLE TOOL EXECUTION (standard path)
+            # ==================================================================
+            action = parsed.get("action", "")
+
+            # Handle final_answer
+            if action == "final_answer":
+                answer = parsed.get("answer", "")
+
+                # Output guard: check for leakage and role confusion
+                from services.output_guard import check_output
+                guard_result = check_output(answer, getattr(self, '_prompt_fragments', None))
+                if not guard_result.safe:
+                    logger.warning(f"Output guard violation in final_answer: {guard_result.violations}")
+                    answer = prompt_manager.get("agent", "safe_fallback_response", lang=lang) or answer
+
+                yield AgentStep(
+                    step_number=step_num,
+                    step_type="final_answer",
+                    content=answer,
+                    reason=parsed.get("reason", ""),
+                )
+                return
+
+            # Validate and resolve tool name (supports short names from small LLMs)
+            resolved = self.tool_registry.resolve_tool_name(action)
+            if not resolved:
+                logger.warning(f"⚠️ Agent step {step_num}: Invalid tool '{action}'")
+                error_content = f"Unknown tool: {action}" if lang == "en" else f"Unbekanntes Tool: {action}"
+                error_step = AgentStep(
+                    step_number=step_num,
+                    step_type="error",
+                    content=error_content,
+                    tool=action,
+                )
+                context.steps.append(error_step)
+                yield error_step
+                # Continue loop — LLM will see the error in history
+                continue
+            if resolved != action:
+                logger.info(f"🔧 Agent step {step_num}: Resolved '{action}' → '{resolved}'")
+                action = resolved
+
+            parameters = parsed.get("parameters", {})
+            reason = parsed.get("reason", "")
+
+            # Auto-attach downloaded documents to email calls
+            if "send_email" in action and context.blob_store:
+                parameters = _auto_attach_blobs(parameters, context)
+
+            # Resolve any $blob: references from previous tool results
+            resolved_parameters = _resolve_blobs(parameters, context.blob_store)
+
+            # Yield tool_call step (with display-safe params — no base64 content)
+            display_params = {
+                k: (f"[{len(v)} chars]" if isinstance(v, str) and len(v) > 200 else v)
+                for k, v in parameters.items()
+            } if parameters else parameters
+            # Truncate attachment content in display
+            if "attachments" in (display_params or {}):
+                display_params["attachments"] = [
+                    {k: (f"[{len(v)} chars]" if k == "content_base64" and isinstance(v, str) else v)
+                     for k, v in att.items()}
+                    for att in display_params.get("attachments", [])
+                    if isinstance(att, dict)
+                ]
+            tool_call_step = AgentStep(
+                step_number=step_num,
+                step_type="tool_call",
+                tool=action,
+                parameters=display_params,
+                reason=reason,
+            )
+            context.steps.append(tool_call_step)
+            yield tool_call_step
+
+            # Execute the tool (with resolved blob data)
+            try:
+                intent_data = {
+                    "intent": action,
+                    "parameters": resolved_parameters,
+                    "confidence": 1.0,
+                }
+                result = await executor.execute(
+                    intent_data, user_permissions=user_permissions,
+                    user_id=user_id, progress_sink=progress_sink,
+                )
+            except Exception as e:
+                logger.error(f"❌ Agent tool execution failed: {action} — {e}")
+                error_msg = f"Tool error: {e!s}" if lang == "en" else f"Tool-Fehler: {e!s}"
+                result = {
+                    "success": False,
+                    "message": error_msg,
+                    "action_taken": False,
+                }
+
+            logger.info(f"🤖 Agent step {step_num} tool result: success={result.get('success')}, has_data={result.get('data') is not None}, message_len={len(result.get('message', ''))}")
+
+            # Apply MCP response compaction (field-level filtering)
+            from services.mcp_compact import compact_mcp_result as _compact
+            result = _compact(action, result)
+
+            # Run plugin hooks for post-tool-result processing
+            # (Reva uses this for duplicate detection, sanitization, auto-pagination)
+            from utils.hooks import run_hooks as _run_hooks
+            _hook_results = await _run_hooks(
+                "compact_mcp_result", tool=action, result=result,
+                parameters=parameters, executor=executor,
+            )
+            if _hook_results:
+                result = _hook_results[0]
+
+            # Extract context variables from tool results (for follow-up queries)
+            from services.context_extractor import extract_context_vars
+            extracted = extract_context_vars(action, result)
+            if extracted:
+                context.extracted_vars.update(extracted)
+
+            # Extract large binary blobs before building LLM summary
+            result_data = result.get("data")
+            blob_count_before = len(context.blob_store)
+            if result_data:
+                result_data_for_llm = _extract_blobs(result_data, step_num, context.blob_store, context.blob_meta)
+            else:
+                result_data_for_llm = result_data
+            blob_count_after = len(context.blob_store)
+            if blob_count_after > blob_count_before:
+                logger.info(f"🗄️ Step {step_num}: Extracted {blob_count_after - blob_count_before} blob(s) from data")
+
+            # Also extract blobs from the message text (may contain JSON with content_base64)
+            raw_message = result.get("message", "")
+            if "content_base64" in raw_message:
+                logger.info(f"🗄️ Step {step_num}: Found content_base64 in message ({len(raw_message)} chars)")
+                try:
+                    parsed_msg = json.loads(raw_message)
+                    cleaned_msg = _extract_blobs(parsed_msg, step_num, context.blob_store, context.blob_meta)
+                    result_message = json.dumps(cleaned_msg, ensure_ascii=False)
+                    blob_count_after = len(context.blob_store)  # update after message extraction
+                except (json.JSONDecodeError, TypeError):
+                    result_message = raw_message
+            else:
+                result_message = raw_message
+
+            # Build result summary for the LLM history prompt.
+            # For download results with blobs: show clean metadata only (no blob refs).
+            # The LLM doesn't need to know about blob mechanics — auto-attach handles it.
+            no_result = "No result" if lang == "en" else "Kein Ergebnis"
+            result_message = result_message or no_result
+
+            if blob_count_after > blob_count_before:
+                # This step produced blobs — show clean metadata summary
+                meta = context.blob_meta.get(step_num, {})
+                fname = meta.get("filename", "document.pdf")
+                mtype = meta.get("mime_type", "unknown")
+                attach_note = "Will be auto-attached to email." if lang == "en" else "Wird automatisch an E-Mail angehängt."
+                result_summary = f"Document downloaded: {fname} ({mtype}). {attach_note}"
+                logger.info(f"📎 Step {step_num} summary: {result_summary}")
+            elif result_data_for_llm:
+                data_label = "Data" if lang == "en" else "Daten"
+                data_str = json.dumps(result_data_for_llm, ensure_ascii=False)
+                result_summary = _truncate(f"{result_message} | {data_label}: {data_str}", max_length=settings.agent_response_truncation)
+            else:
+                result_summary = _truncate(result_message, max_length=settings.agent_response_truncation)
+
+            # Yield tool_result step
+            tool_result_step = AgentStep(
+                step_number=step_num,
+                step_type="tool_result",
+                content=result_summary,
+                tool=action,
+                success=result.get("success", False),
+                data=result.get("data"),
+            )
+            context.steps.append(tool_result_step)
+            context.tool_results.append(result)
+            yield tool_result_step
+
+            # ----------------------------------------------------------
+            # Short-circuit on action_required.
+            #
+            # Some internal tools (paperless cold-start confirm, future
+            # multi-step approval flows) return:
+            #   {success: True, message: "<preview>", data: {action_required: ...}}
+            # The semantics: the user MUST see the preview verbatim and
+            # respond. Asking the LLM to "relay verbatim" works most of
+            # the time but the LLM occasionally summarises (e.g.
+            # "Bitte bestätigen Sie die Vorschau") which leaves the
+            # cold-start flow stuck — the pending row exists, the user
+            # sees no preview, no "ja" arrives, no commit fires.
+            # Emit the tool's `message` as final_answer immediately to
+            # close that gap. Tested live on 2026-04-25 against the
+            # paperless confirm flow (forward_attachment_to_paperless
+            # → user "ja" → paperless_commit_upload).
+            tool_data = result.get("data") or {}
+            if isinstance(tool_data, dict) and tool_data.get("action_required"):
+                preview = result.get("message") or ""
+                if preview:
+                    yield AgentStep(
+                        step_number=step_num,
+                        step_type="final_answer",
+                        content=preview,
+                        reason=(
+                            f"Relaying tool preview verbatim — "
+                            f"action_required={tool_data['action_required']}"
+                        ),
+                    )
+                    # Interactive confirm card: when the tool supplied a
+                    # structured `confirm` payload, emit it as its own step so
+                    # the frontend renders a clickable picker (the preview text
+                    # above stays as the assistant bubble + fallback). Attaches
+                    # AFTER the final_answer so the bubble exists first (same
+                    # ordering the `card` step relies on).
+                    if tool_data.get("action_required") == "paperless_confirm" \
+                            and tool_data.get("confirm"):
+                        yield AgentStep(
+                            step_number=step_num,
+                            step_type="paperless_confirm",
+                            data=tool_data,
+                        )
+                    return
+
+            # Check for repeated empty results from the same tool
+            if _is_empty_result(result):
+                context.record_empty_result(action)
+                if context.has_repeated_empty(action, threshold=2):
+                    logger.warning(f"🔄 Agent repeated empty results for '{action}' at step {step_num}")
+                    yield AgentStep(
+                        step_number=step_num,
+                        step_type="error",
+                        content=prompt_manager.get("agent", "error_empty_results", lang=lang, tool=action),
+                        tool=action,
+                    )
+                    summary_step = await self._build_summary_answer(context, step_num, message, ollama, agent_model, lang=lang, agent_client=agent_client)
+                    yield summary_step
+                    return
+
+            # Check for infinite loop (same tool called repeatedly)
+            if context.detect_infinite_loop(min_repetitions=3):
+                logger.warning(f"🔄 Agent infinite loop detected at step {step_num} (tool: {action})")
+                yield AgentStep(
+                    step_number=step_num,
+                    step_type="error",
+                    content=prompt_manager.get("agent", "error_loop_detected", lang=lang, tool=action),
+                    tool=action,
+                )
+                summary_step = await self._build_summary_answer(context, step_num, message, ollama, agent_model, lang=lang, agent_client=agent_client)
+                yield summary_step
+                return
+
+        # Max steps reached — summarize collected results via LLM
+        logger.warning(f"⚠️ Agent reached max steps ({self.max_steps})")
+        summary_step = await self._build_summary_answer(context, self.max_steps, message, ollama, agent_model, lang=lang, agent_client=agent_client)
+        yield summary_step
+
+    async def _build_summary_answer(
+        self,
+        context: AgentContext,
+        step_num: int,
+        original_message: str,
+        ollama: "OllamaService",
+        agent_model: str,
+        lang: str = "de",
+        agent_client=None,
+    ) -> AgentStep:
+        """
+        Summarize collected tool results into a natural-language answer via LLM.
+
+        Falls back to a static message if the LLM call fails.
+        """
+        collected = []
+        for step in context.steps:
+            if step.step_type == "tool_result" and step.success:
+                collected.append(step.content)
+
+        if not collected:
+            reason_text = "No results collected" if lang == "en" else "Keine Ergebnisse gesammelt"
+            return AgentStep(
+                step_number=step_num,
+                step_type="final_answer",
+                content=prompt_manager.get("agent", "error_incomplete", lang=lang),
+                reason=reason_text,
+            )
+
+        # Build a summary prompt from externalized template
+        results_text = "\n".join(f"- {c}" for c in collected)
+        summary_prompt_text = prompt_manager.get(
+            "agent", "summary_prompt", lang=lang,
+            message=original_message,
+            results=results_text
+        )
+
+        # Get LLM options for summary (YAML wins; module-level constant is fallback)
+        llm_options_summary = _llm_options_or_default(
+            "llm_options_summary", _DEFAULT_LLM_OPTIONS_SUMMARY,
+        )
+        summary_system = prompt_manager.get("agent", "summary_system_message", lang=lang)
+
+        client = agent_client or ollama.client
+        try:
+            classification_kwargs = get_classification_chat_kwargs(agent_model)
+            raw_response = await asyncio.wait_for(
+                client.chat(
+                    model=agent_model,
+                    messages=[
+                        {"role": "system", "content": summary_system},
+                        {"role": "user", "content": summary_prompt_text},
+                    ],
+                    options=llm_options_summary,
+                    **classification_kwargs,
+                ),
+                timeout=self.step_timeout,
+            )
+            summary = (extract_response_content(raw_response) or "").strip()
+
+            # Track tokens for summary call
+            context.track_tokens(summary_prompt_text, summary)
+
+            if summary:
+                logger.info(f"✅ Agent summary generated ({len(summary)} chars)")
+                reason_text = "LLM summary of collected results" if lang == "en" else "LLM-Zusammenfassung der gesammelten Ergebnisse"
+                return AgentStep(
+                    step_number=step_num,
+                    step_type="final_answer",
+                    content=summary,
+                    reason=reason_text,
+                )
+        except Exception as e:
+            logger.warning(f"⚠️ Agent summary LLM call failed: {e}")
+
+        # Fallback: static message (should rarely happen)
+        reason_text = "Summary failed" if lang == "en" else "Zusammenfassung fehlgeschlagen"
+        return AgentStep(
+            step_number=step_num,
+            step_type="final_answer",
+            content=prompt_manager.get("agent", "error_summary_failed", lang=lang),
+            reason=reason_text,
+        )
+
+    def _build_fallback_answer(self, context: AgentContext, step_num: int, error: str, lang: str = "de") -> AgentStep:
+        """Build a fallback answer when an error occurs."""
+        if lang == "en":
+            content = f"Sorry, an error occurred while processing: {error}"
+            reason = "Error fallback"
+        else:
+            content = f"Entschuldigung, bei der Bearbeitung ist ein Fehler aufgetreten: {error}"
+            reason = "Fehler-Fallback"
+        return AgentStep(
+            step_number=step_num,
+            step_type="final_answer",
+            content=content,
+            reason=reason,
+        )
+
+
+def _auto_attach_blobs(parameters: dict, context: AgentContext) -> dict:
+    """
+    Auto-attach downloaded documents to email parameters.
+
+    When the LLM calls send_email, it often fails to properly reference
+    blob data (3B models can't follow $blob: reference instructions reliably).
+    This function automatically builds the attachments array from previously
+    downloaded documents stored in the blob store.
+    """
+    if not context.blob_meta:
+        return parameters
+
+    # Build attachments from blob store metadata
+    auto_attachments = []
+    for step_key, meta in sorted(context.blob_meta.items()):
+        blob_ref = meta.get("blob_ref")
+        if not blob_ref or blob_ref not in context.blob_store:
+            continue
+        auto_attachments.append({
+            "filename": meta.get("filename", f"document_{step_key}.pdf"),
+            "mime_type": meta.get("mime_type", "application/pdf"),
+            "content_base64": context.blob_store[blob_ref],
+        })
+
+    if not auto_attachments:
+        return parameters
+
+    # Replace whatever attachments the LLM tried to construct
+    parameters = dict(parameters)  # don't mutate original
+    parameters["attachments"] = auto_attachments
+    logger.info(f"📎 Auto-attached {len(auto_attachments)} document(s) to email")
+    return parameters
+
+
+def _recover_send_email(response_text: str, context: AgentContext) -> dict | None:
+    """
+    Recover a truncated send_email JSON from LLM output.
+
+    When the LLM tries to paste actual base64 content into send_email,
+    the output gets truncated by num_predict. This function detects the
+    pattern and reconstructs the call using blob store data.
+    """
+    # Check if this looks like a truncated send_email attempt
+    if "send_email" not in response_text:
+        return None
+
+    # Try to extract the basic fields before the attachments array
+    try:
+        # Find the action and basic parameters
+        action_match = re.search(r'"action"\s*:\s*"([^"]*send_email[^"]*)"', response_text)
+        if not action_match:
+            return None
+
+        action = action_match.group(1)
+
+        # Extract simple string fields
+        account_match = re.search(r'"account"\s*:\s*"([^"]*)"', response_text)
+        to_match = re.search(r'"to"\s*:\s*"([^"]*)"', response_text)
+        subject_match = re.search(r'"subject"\s*:\s*"([^"]*)"', response_text)
+        body_match = re.search(r'"body"\s*:\s*"((?:[^"\\]|\\.)*)"', response_text)
+
+        if not (to_match and subject_match):
+            return None
+
+        parameters = {
+            "to": to_match.group(1),
+            "subject": subject_match.group(1),
+            "body": body_match.group(1) if body_match else "",
+        }
+        if account_match:
+            parameters["account"] = account_match.group(1)
+
+        # Attachments will be auto-attached from blob store
+        reason_match = re.search(r'"reason"\s*:\s*"((?:[^"\\]|\\.)*)"', response_text)
+
+        recovered = {
+            "action": action,
+            "parameters": parameters,
+            "reason": reason_match.group(1) if reason_match else "Recovered from truncated output",
+        }
+        logger.info(f"🔧 Recovered truncated send_email call: to={parameters['to']}, subject={parameters['subject']}")
+        return recovered
+
+    except Exception as e:
+        logger.debug(f"🔧 send_email recovery failed: {e}")
+        return None
+
+
+def step_to_ws_message(step: AgentStep) -> dict:
+    """Convert an AgentStep to a WebSocket message dict.
+
+    Credential sanitization is applied here (not in execute_tool) so
+    the agent loop keeps real API keys for inter-tool chaining while
+    the frontend only sees redacted values.
+    """
+    from services.mcp_client import _sanitize_credentials
+
+    if step.step_type == "thinking":
+        return {
+            "type": "agent_thinking",
+            "step": step.step_number,
+            "content": step.content,
+        }
+    elif step.step_type == "tool_call":
+        # Sanitize parameters that may contain credentials
+        params = step.parameters or {}
+        sanitized_params = {
+            k: _sanitize_credentials(v) if isinstance(v, str) else v
+            for k, v in params.items()
+        }
+        return {
+            "type": "agent_tool_call",
+            "step": step.step_number,
+            "tool": step.tool,
+            "parameters": sanitized_params,
+            "reason": step.reason or "",
+        }
+    elif step.step_type == "tool_result":
+        return {
+            "type": "agent_tool_result",
+            "step": step.step_number,
+            "tool": step.tool,
+            "success": step.success,
+            "message": _sanitize_credentials(step.content) if step.content else step.content,
+            "data": _sanitize_credentials(json.dumps(step.data)) if step.data else step.data,
+        }
+    elif step.step_type == "final_answer":
+        return {
+            "type": "stream",
+            "content": step.content,
+        }
+    elif step.step_type == "error":
+        return {
+            "type": "agent_tool_result",
+            "step": step.step_number,
+            "tool": step.tool,
+            "success": False,
+            "message": _sanitize_credentials(step.content) if step.content else step.content,
+        }
+    elif step.step_type == "card":
+        # Adaptive Card payload from a post_orchestration hook handler.
+        # Frontend renders via AdaptiveCardRenderer attached to the latest
+        # assistant message. When the hook also returned a 1-line lede
+        # via ``replace_text``, the frontend overwrites the assistant
+        # bubble's prose so the card isn't doubled by the streamed
+        # synthesis.
+        data = step.data or {}
+        msg: dict = {"type": "card", "card": data.get("card")}
+        if data.get("replace_text"):
+            msg["replace_text"] = data["replace_text"]
+        return msg
+    elif step.step_type == "paperless_confirm":
+        # Interactive Paperless confirm card. Carries the structured per-field
+        # options the frontend renders as a clickable picker; the user's choice
+        # comes back as a {type:"paperless_confirm"} frame (see chat_handler).
+        data = step.data or {}
+        confirm = data.get("confirm") or {}
+        return {
+            "type": "paperless_confirm_request",
+            "confirm_token": data.get("confirm_token"),
+            "attachment_id": data.get("attachment_id"),
+            "filename": data.get("filename"),
+            "summary": confirm.get("summary") or {},
+            "fields": confirm.get("fields") or [],
+        }
+    else:
+        return {
+            "type": "agent_thinking",
+            "step": step.step_number,
+            "content": step.content,
+        }
+
+
+# ============================================================================
+# Self-learning Phase 1 — post-turn skill bookkeeping (fire-and-forget)
+# ============================================================================
+
+# Strong-reference set for the fire-and-forget post-turn tasks. asyncio
+# only weak-refs tasks; without this set, Python is free to GC the task
+# before the SkillExtractor LLM call completes. Pattern lifted from
+# whisper_service._spawn_background.
+_skill_background_tasks: set[asyncio.Task] = set()
+
+
+def _spawn_skill_task(coro) -> None:
+    """Schedule a fire-and-forget skill-related coroutine that the event
+    loop won't GC before completion."""
+    task = asyncio.create_task(coro)
+    _skill_background_tasks.add(task)
+    task.add_done_callback(_skill_background_tasks.discard)
+
+
+async def _post_turn_skill_bookkeeping(
+    *,
+    steps: list,
+    injected_skill_ids: list[int],
+    user_id: int | None,
+    user_message: str,
+    lang: str,
+    tools_available: list[str] | None = None,
+    session_id: str | None = None,
+) -> None:
+    """Runs after the agent turn completes. Four responsibilities, each
+    gated on its OWN feature flag (NOT on the parent skills_enabled):
+
+    1. Record outcome on any skills that were injected into this turn's
+       prompt (gated on skills_enabled — only relevant when skills are
+       on, since injected_skill_ids comes from the skill-inject path).
+    2. Record per-tool outcomes (gated on tool_health_tracking_enabled).
+    3. If the turn was complex AND successful AND has an owner, ask the
+       SkillExtractor to distill a new procedural skill (gated on
+       skills_enabled + skill_extract_enabled + user_id).
+    4. Persist the full turn trace (gated on trajectory_capture_enabled).
+
+    The independent gating means each sub-feature can be opted into
+    without enabling the others — the env-var docs presented them as
+    independent master switches and this matches that.
+
+    Errors are logged and swallowed — this is a side task, never a
+    blocker for the response path.
+    """
+    # Defer-imported to keep the module's top-level import cost unchanged
+    # for the hot path.
+    from services.database import AsyncSessionLocal
+    from services.skill_extractor import SkillExtractor
+    from services.skill_service import SkillService
+    from services.tool_outcome_service import ToolOutcomeService
+    from services.trajectory_service import TrajectoryService
+
+    # Outcome heuristic: turn was successful if a final_answer step exists
+    # AND no error step appeared. Tool failures alone don't count — they
+    # may be recoverable mid-turn (the agent retried and succeeded).
+    has_final = any(getattr(s, "step_type", "") == "final_answer" for s in steps)
+    has_error = any(getattr(s, "step_type", "") == "error" for s in steps)
+    turn_success = has_final and not has_error
+
+    # Skill outcome bookkeeping — only meaningful when skills are on.
+    if settings.skills_enabled and injected_skill_ids:
+        try:
+            async with AsyncSessionLocal() as db:
+                svc = SkillService(db)
+                for sid in injected_skill_ids:
+                    try:
+                        await svc.record_outcome(sid, turn_success)
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning(f"⚠️ Skill outcome recording failed (id={sid}): {e}")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"⚠️ Skill outcome session failed: {e}")
+
+    # Tool-outcome tracking — independently gated. Best-effort per-tool
+    # counters keyed by (user_id, tool_name). The service's own user_id
+    # is None guard kicks in for anonymous turns; the feature flag check
+    # here is the master switch.
+    if settings.tool_health_tracking_enabled:
+        try:
+            async with AsyncSessionLocal() as db:
+                t_outcome = ToolOutcomeService(db)
+                await t_outcome.record_from_steps(user_id=user_id, steps=steps)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"⚠️ Tool-outcome recording failed: {e}")
+
+    # Skill auto-extraction: gated on skills_enabled + skill_extract_enabled
+    # + turn_success + owner present (extraction must have an owner to
+    # attribute the new skill to).
+    extracted_skill_id: int | None = None
+    if (settings.skills_enabled
+            and turn_success
+            and settings.skill_extract_enabled
+            and user_id is not None):
+        try:
+            extractor = SkillExtractor()
+            draft = await extractor.extract(
+                user_message=user_message, steps=steps, lang=lang,
+            )
+            if draft is not None:
+                async with AsyncSessionLocal() as db:
+                    svc = SkillService(db)
+                    new_skill = await svc.create_auto_extracted(
+                        user_id=user_id,
+                        title=draft.title,
+                        body_md=draft.body_md,
+                        trigger_examples=draft.trigger_examples,
+                        tool_sequence=draft.tool_sequence,
+                        # Auto-extracted skills land in the owner's self-tier
+                        # by default. Promotion is a manual owner action via
+                        # /api/skills/{id}.
+                        circle_tier=0,
+                    )
+                    extracted_skill_id = new_skill.id
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"⚠️ Skill auto-extraction failed: {e}")
+
+    # Trajectory capture. Independently gated on trajectory_capture_enabled.
+    if settings.trajectory_capture_enabled:
+        # Resolve session_id (string) → Conversation.id (int PK) so the
+        # exported trajectory rows can join back to the conversation/
+        # messages tables. Without this every row carries NULL
+        # conversation_id and downstream analysis can't tie a turn back
+        # to its conversation. One SELECT per turn, indexed lookup.
+        conv_id: int | None = None
+        if session_id:
+            try:
+                from models.database import Conversation
+                from sqlalchemy import select as _select
+                async with AsyncSessionLocal() as conv_db:
+                    conv_id = (await conv_db.execute(
+                        _select(Conversation.id).where(
+                            Conversation.session_id == session_id
+                        )
+                    )).scalar_one_or_none()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"⚠️ Trajectory conv_id resolve failed for "
+                    f"session={session_id!r}: {e}"
+                )
+        try:
+            async with AsyncSessionLocal() as db:
+                t_svc = TrajectoryService(db)
+                await t_svc.save(
+                    user_id=user_id,
+                    conversation_id=conv_id,
+                    user_message=user_message,
+                    steps=steps,
+                    lang=lang,
+                    # Snapshot of tool names the agent had access to this
+                    # turn. The producer (run.finally) captures the dict
+                    # keys; without this, every exported trajectory carries
+                    # an empty tools_available field — the LoRA pipeline
+                    # then trains against "agent called unavailable tool"
+                    # patterns instead of the real catalog.
+                    tools_available=list(tools_available or []),
+                    used_skill_ids=injected_skill_ids,
+                    extracted_skill_id=extracted_skill_id,
+                )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"⚠️ Trajectory capture failed: {e}")
